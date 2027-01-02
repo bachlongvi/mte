@@ -77,7 +77,11 @@ fn run_cli(sandbox: &Sandbox, args: &[&str], stdin: Option<&str>) -> Output {
         let mut child = cmd.spawn().unwrap();
         {
             let mut handle = child.stdin.take().unwrap();
-            handle.write_all(input.as_bytes()).unwrap();
+            if let Err(err) = handle.write_all(input.as_bytes())
+                && err.kind() != std::io::ErrorKind::BrokenPipe
+            {
+                panic!("failed to write stdin to CLI: {err}");
+            }
         }
         child.wait_with_output().unwrap()
     } else {
