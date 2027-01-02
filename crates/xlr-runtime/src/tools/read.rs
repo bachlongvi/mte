@@ -377,6 +377,50 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn rejects_junction_escape_and_linked_allowed_dir() {
+        use crate::guard::test_support::junction;
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("work");
+        let real_memory = dir.path().join("real-memory");
+        let link_memory = dir.path().join("link-memory");
+        let outside_dir = dir.path().join("outside-dir");
+        fs::create_dir_all(&cwd).unwrap();
+        fs::create_dir_all(&real_memory).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+        fs::write(real_memory.join("index.md"), "index\n").unwrap();
+        fs::write(outside_dir.join("secret.txt"), "secret\n").unwrap();
+
+        junction(&cwd.join("escape-dir"), &outside_dir);
+        let err = run_read(&cwd, &[], &json!({"path": "escape-dir/secret.txt"})).unwrap_err();
+        assert!(err.contains("outside the working directory"), "{err}");
+
+        junction(&link_memory, &real_memory);
+        let allowed = vec![link_memory];
+        assert!(
+            run_read_with_allowed(
+                &cwd,
+                &[],
+                &allowed,
+                &json!({"path": real_memory.join("index.md").to_str().unwrap()}),
+            )
+            .is_err()
+        );
+
+        let allowed = vec![real_memory.clone()];
+        junction(&real_memory.join("escape"), &outside_dir);
+        assert!(
+            run_read_with_allowed(
+                &cwd,
+                &[],
+                &allowed,
+                &json!({"path": real_memory.join("escape/secret.txt").to_str().unwrap()}),
+            )
+            .is_err()
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn rejects_symlinked_allowed_dir_and_escape_inside_it() {

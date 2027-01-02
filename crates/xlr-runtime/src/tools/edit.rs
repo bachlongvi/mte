@@ -836,6 +836,28 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn rejects_escaping_junction() {
+        use crate::guard::test_support::junction;
+        let (dir, cwd) = setup(b"inside");
+        let outside_dir = dir.path().join("outside-dir");
+        fs::create_dir_all(&outside_dir).unwrap();
+        fs::write(outside_dir.join("outside.txt"), "outside").unwrap();
+        junction(&cwd.join("linkdir"), &outside_dir);
+        let err = run_edit(
+            &cwd,
+            &[],
+            &json!({"path": "linkdir/outside.txt", "old_text": "outside", "new_text": "x"}),
+        )
+        .unwrap_err();
+        assert!(err.contains("outside the working directory"), "{err}");
+        assert_eq!(
+            fs::read_to_string(outside_dir.join("outside.txt")).unwrap(),
+            "outside"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn rejects_escaping_symlink_and_fifo() {

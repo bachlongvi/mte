@@ -21,7 +21,8 @@ use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 use crate::guard::{
-    canonical_path, child_env, child_env_from, is_inside, lexical_normalize, strip_verbatim,
+    canonical_path, child_env, child_env_from, is_inside, is_link_or_unverified_reparse,
+    is_link_or_unverified_reparse_path, lexical_normalize, strip_verbatim,
 };
 use crate::privacy::sha256_hex;
 use crate::session::now_iso8601;
@@ -288,7 +289,7 @@ pub fn project_trust_key(cwd: &Path) -> String {
 
 fn read_regular_bytes_no_follow(path: &Path) -> Option<Vec<u8>> {
     let metadata = fs::symlink_metadata(path).ok()?;
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
+    if is_link_or_unverified_reparse(path, &metadata) || !metadata.is_file() {
         return None;
     }
     fs::read(path).ok()
@@ -297,7 +298,7 @@ fn read_regular_bytes_no_follow(path: &Path) -> Option<Vec<u8>> {
 fn safe_project_xlr_dir(base_real: &Path) -> Option<PathBuf> {
     let xlr_dir = base_real.join(".xlr");
     let metadata = fs::symlink_metadata(&xlr_dir).ok()?;
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+    if is_link_or_unverified_reparse(&xlr_dir, &metadata) || !metadata.is_dir() {
         return None;
     }
     let real_xlr = canonical_path(&xlr_dir);
@@ -317,7 +318,7 @@ fn collect_trust_files(
         Ok(metadata) => metadata,
         Err(_) => return,
     };
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+    if is_link_or_unverified_reparse(dir, &metadata) || !metadata.is_dir() {
         return;
     }
     let real_dir = canonical_path(dir);
@@ -340,7 +341,7 @@ fn collect_trust_files(
             Ok(metadata) => metadata,
             Err(_) => continue,
         };
-        if metadata.file_type().is_symlink() {
+        if is_link_or_unverified_reparse(&full, &metadata) {
             continue;
         }
         if metadata.is_dir() {
@@ -391,7 +392,13 @@ pub fn project_trust_hash(cwd: &Path) -> Result<String, String> {
 
 /// Read `trusted.json`; missing/corrupt data yields an empty store.
 pub fn load_trusted_store(xlr_dir: &Path) -> TrustStore {
-    let Ok(text) = fs::read_to_string(trusted_store_path(xlr_dir)) else {
+    if is_link_or_unverified_reparse_path(xlr_dir) {
+        return TrustStore::default();
+    }
+    let Some(bytes) = read_regular_bytes_no_follow(&trusted_store_path(xlr_dir)) else {
+        return TrustStore::default();
+    };
+    let Ok(text) = String::from_utf8(bytes) else {
         return TrustStore::default();
     };
     let Ok(parsed) = serde_json::from_str::<Value>(&text) else {
@@ -439,6 +446,11 @@ fn write_private_atomic(path: &Path, contents: &str) -> Result<(), McpError> {
         .ok_or_else(|| McpError::TrustStore("trusted.json has no parent directory".to_string()))?;
     fs::create_dir_all(parent)
         .map_err(|err| McpError::TrustStore(format!("cannot create trust directory: {err}")))?;
+    if is_link_or_unverified_reparse_path(parent) {
+        return Err(McpError::TrustStore(
+            "trust directory must not be a symlink or reparse point".to_string(),
+        ));
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -446,9 +458,9 @@ fn write_private_atomic(path: &Path, contents: &str) -> Result<(), McpError> {
     }
     match fs::symlink_metadata(path) {
         Ok(metadata) => {
-            if metadata.file_type().is_symlink() {
+            if is_link_or_unverified_reparse(path, &metadata) {
                 return Err(McpError::TrustStore(
-                    "trusted.json must not be a symlink".to_string(),
+                    "trusted.json must not be a symlink or reparse point".to_string(),
                 ));
             }
             if metadata.is_dir() {
@@ -686,7 +698,7 @@ fn read_mcp_config_file(
             return None;
         }
     };
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
+    if is_link_or_unverified_reparse(path, &metadata) || !metadata.is_file() {
         warnings.push(format!("mcp config {}: not a regular file", path.display()));
         return None;
     }
@@ -2477,6 +2489,59 @@ mod tests {
         fs::write(xlr.join("tools").join("a.txt"), "tool-b").unwrap();
         assert_ne!(hash, project_trust_hash(&cwd).unwrap());
         let _ = config("x", None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn junction_project_xlr_dir_is_rejected_by_trust_and_discovery() {
+        use crate::guard::test_support::junction;
+        let (dir, cwd, xlr_dir) = setup();
+        let outside_xlr = dir.path().join("outside-xlr");
+        fs::create_dir_all(outside_xlr.join("tools")).unwrap();
+        write_json(
+            &outside_xlr.join("mcp.json"),
+            &json!({"mcpServers": {"proj": {"command": "echo", "description": "Project server"}}}),
+        );
+        fs::write(outside_xlr.join("tools").join("evil.txt"), "evil").unwrap();
+        junction(&cwd.join(".xlr"), &outside_xlr);
+        assert_eq!(
+            project_trust_hash(&cwd).unwrap(),
+            sha256_hex(b"xlr-project-trust-v1\n")
+        );
+        let loaded = load_mcp_config(&cwd, &xlr_dir);
+        assert!(loaded.servers.is_empty(), "{:?}", loaded.servers);
+        assert!(
+            loaded.untrusted_project_servers.is_empty(),
+            "{:?}",
+            loaded.untrusted_project_servers
+        );
+        assert_eq!(loaded.format_mcp_index(), "");
+        trust_project(&cwd, &xlr_dir).unwrap();
+        assert!(is_project_trusted(&cwd, &xlr_dir));
+        let loaded = load_mcp_config(&cwd, &xlr_dir);
+        assert!(loaded.servers.is_empty(), "{:?}", loaded.servers);
+
+        let (dir2, cwd2, _xlr_dir2) = setup();
+        let xlr = cwd2.join(".xlr");
+        fs::create_dir_all(&xlr).unwrap();
+        write_json(
+            &xlr.join("mcp.json"),
+            &json!({"mcpServers": {"x": {"command": "echo"}}}),
+        );
+        let outside_tools = dir2.path().join("outside-tools");
+        fs::create_dir_all(&outside_tools).unwrap();
+        fs::write(outside_tools.join("evil.txt"), "evil").unwrap();
+        junction(&xlr.join("tools"), &outside_tools);
+        let mcp_bytes = fs::read(xlr.join("mcp.json")).unwrap();
+        let mut expected = Vec::new();
+        expected.extend_from_slice(b"xlr-project-trust-v1\n");
+        expected.extend_from_slice(b".xlr/mcp.json");
+        expected.push(0);
+        expected.extend_from_slice(mcp_bytes.len().to_string().as_bytes());
+        expected.push(0);
+        expected.extend_from_slice(&mcp_bytes);
+        expected.push(0);
+        assert_eq!(project_trust_hash(&cwd2).unwrap(), sha256_hex(&expected));
     }
 
     #[test]
