@@ -77,7 +77,11 @@ fn run_line_cli(sandbox: &Sandbox, args: &[&str], stdin: &str) -> Output {
     let mut child = cmd.spawn().unwrap();
     {
         let mut handle = child.stdin.take().unwrap();
-        handle.write_all(stdin.as_bytes()).unwrap();
+        if let Err(err) = handle.write_all(stdin.as_bytes())
+            && err.kind() != std::io::ErrorKind::BrokenPipe
+        {
+            panic!("failed to write stdin to CLI: {err}");
+        }
     }
     child.wait_with_output().unwrap()
 }
@@ -2935,7 +2939,11 @@ fn run_line_cli_xlr_home(sandbox: &Sandbox, xlr_home: &Path, args: &[&str], stdi
     let mut child = cmd.spawn().unwrap();
     {
         let mut handle = child.stdin.take().unwrap();
-        handle.write_all(stdin.as_bytes()).unwrap();
+        if let Err(err) = handle.write_all(stdin.as_bytes())
+            && err.kind() != std::io::ErrorKind::BrokenPipe
+        {
+            panic!("failed to write stdin to CLI: {err}");
+        }
     }
     child.wait_with_output().unwrap()
 }
