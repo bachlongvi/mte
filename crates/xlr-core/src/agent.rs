@@ -762,7 +762,9 @@ impl Agent {
 
                 // Collect the contiguous read-only run; parse/unknown errors or any other tool
                 // act as barriers and are handled in submission order by the next iteration.
-                let mut items: Vec<(&ToolCall, Value)> = vec![(call, args)];
+                // The first call was already preflighted above; every following call gets the same
+                // validation and preflight exactly once before any ToolStart or execution.
+                let mut items: Vec<(&ToolCall, Value, Option<String>)> = vec![(call, args, None)];
                 let mut next_index = call_index + 1;
                 while next_index < calls.len() {
                     let candidate = &calls[next_index];
@@ -777,29 +779,45 @@ impl Agent {
                     else {
                         break;
                     };
-                    items.push((candidate, candidate_args));
+                    let denied = tools.preflight(candidate, &candidate_args).err();
+                    items.push((candidate, candidate_args, denied));
                     next_index += 1;
                 }
                 // Box arguments so their addresses stay stable while futures borrow them.
-                let boxed: Vec<(&ToolCall, Box<Value>)> = items
+                let boxed: Vec<(&ToolCall, Box<Value>, Option<String>)> = items
                     .into_iter()
-                    .map(|(call, args)| (call, Box::new(args)))
+                    .map(|(call, args, denied)| (call, Box::new(args), denied))
                     .collect();
-                for (call, _) in &boxed {
-                    emit_event(
-                        emit,
-                        AgentEvent::ToolStart {
-                            call: (*call).clone(),
-                        },
-                    );
+                for (call, _, denied) in &boxed {
+                    if denied.is_none() {
+                        emit_event(
+                            emit,
+                            AgentEvent::ToolStart {
+                                call: (*call).clone(),
+                            },
+                        );
+                    }
                 }
-                let futures = boxed
+                let valid_indices: Vec<usize> = boxed
                     .iter()
-                    .map(|(call, args)| tools.execute(call, args.as_ref(), cancel))
+                    .enumerate()
+                    .filter_map(|(index, (_, _, denied))| denied.is_none().then_some(index))
+                    .collect();
+                let futures = valid_indices
+                    .iter()
+                    .map(|&index| {
+                        let (call, args, _) = &boxed[index];
+                        tools.execute(call, args.as_ref(), cancel)
+                    })
                     .collect::<Vec<_>>();
                 let outcomes = join_parallel(futures, cancel, MAX_PARALLEL_READS).await;
-                for ((call, _), outcome) in boxed.iter().zip(outcomes) {
-                    match outcome {
+                let mut outcomes = outcomes.into_iter();
+                for (call, _, denied) in &boxed {
+                    if let Some(message) = denied {
+                        settle_error(emit, &mut self.messages, call, message.clone());
+                        continue;
+                    }
+                    match outcomes.next().flatten() {
                         Some(outcome) => {
                             settle_outcome(emit, &mut self.messages, call, outcome);
                         }
