@@ -4,14 +4,13 @@
 //! multi-edit `{ path, edits: [{ old_text, new_text }] }` form. Multi-edits are evaluated against
 //! the original file text, must each match uniquely and non-overlap, and commit atomically.
 
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 use xlr_core::ToolSchema;
 
-use crate::guard::{real_target_in, reject_special_file, replace_file};
-use crate::tools::{opt_bool_arg, str_arg};
+use crate::guard::{capture_target_state, real_target_in, replace_file, validate_target_state};
+use crate::tools::{PreparedFileMutation, opt_bool_arg, str_arg};
 
 const MAX_DIFF_CHARS: usize = 4_000;
 
@@ -61,6 +60,10 @@ fn validate_pair(old_text: &str, new_text: &str) -> Result<(), String> {
         return Err("old_text and new_text are identical; nothing to change".to_string());
     }
     Ok(())
+}
+
+pub(crate) fn validate_args(args: &Value) -> Result<(), String> {
+    parse_request(args).map(|_| ())
 }
 
 fn parse_request(args: &Value) -> Result<(String, EditRequest), String> {
@@ -331,7 +334,25 @@ fn diff_ops<'a>(old_lines: &[&'a str], new_lines: &[&'a str]) -> Vec<DiffOp<'a>>
     ops
 }
 
-fn unified_diff(path: &str, old: &str, new: &str) -> String {
+/// Appends one unified-diff line. Input lines come from `split_inclusive('\n')`, so CRLF
+/// carriage returns stay visible and a missing trailing newline is marked explicitly instead
+/// of being lost to line splitting.
+fn push_diff_line(body: &mut String, prefix: char, line: &str) {
+    body.push(prefix);
+    match line.strip_suffix('\n') {
+        Some(content) => {
+            body.push_str(content);
+            body.push('\n');
+        }
+        None => {
+            body.push_str(line);
+            body.push('\n');
+            body.push_str("\\ No newline at end of file\n");
+        }
+    }
+}
+
+fn unified_diff_with_limit(path: &str, old: &str, new: &str, limit: Option<usize>) -> String {
     if old == new {
         return String::new();
     }
@@ -339,10 +360,12 @@ fn unified_diff(path: &str, old: &str, new: &str) -> String {
         .chars()
         .map(|ch| if ch == '\n' || ch == '\r' { ' ' } else { ch })
         .collect();
-    let old_lines: Vec<&str> = old.lines().collect();
-    let new_lines: Vec<&str> = new.lines().collect();
+    // Keep every line's terminator so CRLF differences and trailing-newline presence are
+    // compared and rendered exactly.
+    let old_lines: Vec<&str> = old.split_inclusive('\n').collect();
+    let new_lines: Vec<&str> = new.split_inclusive('\n').collect();
     let ops = diff_ops(&old_lines, &new_lines);
-    let mut changed: Vec<usize> = ops
+    let changed: Vec<usize> = ops
         .iter()
         .enumerate()
         .filter_map(|(index, op)| match op {
@@ -350,15 +373,13 @@ fn unified_diff(path: &str, old: &str, new: &str) -> String {
             _ => Some(index),
         })
         .collect();
-    if changed.is_empty() {
-        // Only a trailing-newline change was not visible to line splitting.
-        let _ = &changed;
+    let Some(&first_changed) = changed.first() else {
         return String::new();
-    }
+    };
     let context = 2usize;
     let mut hunks: Vec<(usize, usize)> = Vec::new();
-    let mut start = changed[0];
-    let mut end = changed[0];
+    let mut start = first_changed;
+    let mut end = first_changed;
     for &index in &changed[1..] {
         if index <= end + context * 2 + 1 {
             end = index;
@@ -369,8 +390,6 @@ fn unified_diff(path: &str, old: &str, new: &str) -> String {
         }
     }
     hunks.push((start, end));
-    // Keep only the start positions; `changed` is only used above.
-    changed.clear();
 
     let mut out = format!("--- a/{display_path}\n+++ b/{display_path}\n");
     let mut old_line = 1usize;
@@ -400,21 +419,15 @@ fn unified_diff(path: &str, old: &str, new: &str) -> String {
                 DiffOp::Same(line) => {
                     old_count += 1;
                     new_count += 1;
-                    body.push(' ');
-                    body.push_str(line);
-                    body.push('\n');
+                    push_diff_line(&mut body, ' ', line);
                 }
                 DiffOp::Del(line) => {
                     old_count += 1;
-                    body.push('-');
-                    body.push_str(line);
-                    body.push('\n');
+                    push_diff_line(&mut body, '-', line);
                 }
                 DiffOp::Add(line) => {
                     new_count += 1;
-                    body.push('+');
-                    body.push_str(line);
-                    body.push('\n');
+                    push_diff_line(&mut body, '+', line);
                 }
             }
         }
@@ -422,8 +435,10 @@ fn unified_diff(path: &str, old: &str, new: &str) -> String {
             "@@ -{old_start},{old_count} +{new_start},{new_count} @@\n"
         ));
         out.push_str(&body);
-        if out.chars().count() > MAX_DIFF_CHARS {
-            out = out.chars().take(MAX_DIFF_CHARS).collect();
+        if let Some(limit) = limit
+            && out.chars().count() > limit
+        {
+            out = out.chars().take(limit).collect();
             out.push_str("\n[diff truncated]\n");
             break;
         }
@@ -442,43 +457,65 @@ fn unified_diff(path: &str, old: &str, new: &str) -> String {
     out
 }
 
-pub fn run_edit(cwd: &Path, protected_paths: &[PathBuf], args: &Value) -> Result<String, String> {
+pub(crate) fn unified_diff_unbounded(path: &str, old: &str, new: &str) -> String {
+    unified_diff_with_limit(path, old, new, None)
+}
+
+pub(crate) fn prepare_edit(
+    cwd: &Path,
+    protected_paths: &[PathBuf],
+    args: &Value,
+) -> Result<PreparedFileMutation, String> {
     let (path, request) = parse_request(args)?;
     let real = real_target_in(cwd, &path, protected_paths)?;
-    reject_special_file(&real, &path)?;
-    let metadata = fs::metadata(&real).map_err(|err| {
-        if err.kind() == std::io::ErrorKind::NotFound {
-            format!("file not found: {path}")
-        } else {
-            format!("cannot read {path}: {err}")
-        }
-    })?;
-    if !metadata.is_file() {
-        return Err(format!("not a file: {path}"));
-    }
-    let bytes = fs::read(&real).map_err(|err| format!("cannot read {path}: {err}"))?;
+    let (bytes, original) = capture_target_state(&real, &path)?;
+    let Some(bytes) = bytes else {
+        return Err(format!("file not found: {path}"));
+    };
     let text = String::from_utf8(bytes).map_err(|_| format!("not a UTF-8 text file: {path}"))?;
     let (new_text, count) = build_plan(&path, &text, &request)?;
-    // Revalidate the judged real target right before the atomic replace: a swapped link or
-    // directory in between must not redirect the write.
-    let rechecked = real_target_in(cwd, &path, protected_paths)?;
-    if rechecked != real {
-        return Err(format!(
-            "{path}: the target changed during the edit; nothing was written"
-        ));
-    }
-    replace_file(&real, new_text.as_bytes())?;
     let summary = if count > 1 {
         format!("edited {path} ({count} replacements)")
     } else {
         format!("edited {path}")
     };
-    let diff = unified_diff(&path, &text, &new_text);
-    if diff.is_empty() {
-        Ok(summary)
+    let diff = unified_diff_with_limit(&path, &text, &new_text, Some(MAX_DIFF_CHARS));
+    let result = if diff.is_empty() {
+        summary
     } else {
-        Ok(format!("{summary}\n{diff}"))
+        format!("{summary}\n{diff}")
+    };
+    let preview_diff = unified_diff_unbounded(&path, &text, &new_text);
+    Ok(PreparedFileMutation {
+        tool: "edit",
+        display_path: path,
+        real_path: real,
+        original,
+        new_bytes: new_text.into_bytes(),
+        action: "overwrite",
+        preview_diff,
+        result,
+    })
+}
+
+pub fn run_edit(cwd: &Path, protected_paths: &[PathBuf], args: &Value) -> Result<String, String> {
+    let prepared = prepare_edit(cwd, protected_paths, args)?;
+    // Revalidate the judged real target right before the atomic replace: a swapped link or
+    // directory in between must not redirect the write.
+    let rechecked = real_target_in(cwd, &prepared.display_path, protected_paths)?;
+    if rechecked != prepared.real_path {
+        return Err(format!(
+            "{}: the target changed during the edit; nothing was written",
+            prepared.display_path
+        ));
     }
+    validate_target_state(
+        &prepared.real_path,
+        &prepared.display_path,
+        &prepared.original,
+    )?;
+    replace_file(&prepared.real_path, &prepared.new_bytes)?;
+    Ok(prepared.result)
 }
 
 #[cfg(test)]
@@ -615,6 +652,98 @@ mod tests {
         assert_eq!(
             fs::read(cwd.join("file.txt")).unwrap(),
             b"\xef\xbb\xbfalpha\r\ngamma\r\n"
+        );
+    }
+
+    #[test]
+    fn preview_diff_distinguishes_crlf_and_lf_changes() {
+        let (_dir, cwd) = setup(b"hello\r\n");
+        let prepared = prepare_edit(
+            &cwd,
+            &[],
+            &json!({"path": "file.txt", "old_text": "hello\r\n", "new_text": "hello\n"}),
+        )
+        .unwrap();
+        assert!(
+            !prepared.preview_diff.is_empty(),
+            "{:?}",
+            prepared.preview_diff
+        );
+        assert!(
+            prepared.preview_diff.contains("-hello\r\n"),
+            "{:?}",
+            prepared.preview_diff
+        );
+        assert!(
+            prepared.preview_diff.contains("+hello\n"),
+            "{:?}",
+            prepared.preview_diff
+        );
+
+        let (_dir, cwd) = setup(b"hello\n");
+        let prepared = prepare_edit(
+            &cwd,
+            &[],
+            &json!({"path": "file.txt", "old_text": "hello\n", "new_text": "hello\r\n"}),
+        )
+        .unwrap();
+        assert!(
+            !prepared.preview_diff.is_empty(),
+            "{:?}",
+            prepared.preview_diff
+        );
+        assert!(
+            prepared.preview_diff.contains("-hello\n"),
+            "{:?}",
+            prepared.preview_diff
+        );
+        assert!(
+            prepared.preview_diff.contains("+hello\r\n"),
+            "{:?}",
+            prepared.preview_diff
+        );
+    }
+
+    #[test]
+    fn preview_diff_shows_trailing_newline_changes() {
+        let (_dir, cwd) = setup(b"hello");
+        let prepared = prepare_edit(
+            &cwd,
+            &[],
+            &json!({"path": "file.txt", "old_text": "hello", "new_text": "hello\n"}),
+        )
+        .unwrap();
+        assert!(
+            prepared
+                .preview_diff
+                .contains("-hello\n\\ No newline at end of file\n"),
+            "{:?}",
+            prepared.preview_diff
+        );
+        assert!(
+            prepared.preview_diff.contains("+hello\n"),
+            "{:?}",
+            prepared.preview_diff
+        );
+
+        let (_dir, cwd) = setup(b"hello\n");
+        let prepared = prepare_edit(
+            &cwd,
+            &[],
+            &json!({"path": "file.txt", "old_text": "hello\n", "new_text": "hello"}),
+        )
+        .unwrap();
+        assert!(
+            prepared.preview_diff.contains("-hello\n"),
+            "{:?}",
+            prepared.preview_diff
+        );
+        assert!(
+            prepared
+                .preview_diff
+                .contains("+hello\n\\ No newline at end of file\n"),
+            "{:?}",
+            prepared.preview_diff
         );
     }
 

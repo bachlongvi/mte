@@ -437,6 +437,30 @@ impl Output {
         let _ = stderr.flush();
     }
 
+    fn emit_warning(&mut self, failure: &sessions::SaveFailure) {
+        let text = failure
+            .warning_text()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if self.json {
+            let event = serde_json::json!({
+                "type": "warning",
+                "code": failure.code,
+                "operation": failure.operation,
+                "message": text,
+                "hint": failure.hint,
+            });
+            if let Ok(line) = serde_json::to_string(&event) {
+                self.write_line(&line);
+            }
+        } else {
+            let mut stderr = std::io::stderr().lock();
+            let _ = writeln!(stderr, "Warning: {text}");
+            let _ = stderr.flush();
+        }
+    }
+
     fn handle_event(&mut self, event: AgentEvent) {
         match event {
             AgentEvent::Text { delta } => {
@@ -683,6 +707,7 @@ async fn run_print(flags: Flags, prompt: String) -> i32 {
             auth_scheme: loaded.config.auth_scheme.clone(),
             headers: loaded.config.headers.clone(),
             extra_body: loaded.config.extra_body.clone(),
+            max_output_tokens: model_metadata.max_output_tokens,
             idle_timeout_ms: network.idle_timeout_ms,
             connect_timeout_ms: network.connect_timeout_ms,
             post_finish_drain_ms: network.post_finish_drain_ms,
@@ -750,21 +775,28 @@ async fn run_print(flags: Flags, prompt: String) -> i32 {
         };
         if !outcome.aborted {
             if let Some((summary, tokens_before, tokens_after)) = last_compaction {
-                if let Some(persisted) = persistence.record_compaction(
+                let saved = persistence.record_compaction(
                     agent.messages(),
                     &summary,
                     tokens_before,
                     tokens_after,
                     privacy.as_ref(),
-                ) {
-                    persisted_len = persisted;
+                );
+                if let Some(failure) = saved.failure() {
+                    output.emit_warning(failure);
+                }
+                if saved.saved() > 0 {
+                    persisted_len = saved.saved();
                 }
             } else {
                 let end = agent.messages().len();
                 let start = persisted_len.min(end);
                 let new_messages = agent.messages()[start..end].to_vec();
-                let committed = persistence.commit_turn(&new_messages, privacy.as_ref());
-                persisted_len += committed;
+                let saved = persistence.commit_turn(&new_messages, privacy.as_ref());
+                persisted_len += saved.saved();
+                if let Some(failure) = saved.failure() {
+                    output.emit_warning(failure);
+                }
             }
         }
         let _ = persisted_len;

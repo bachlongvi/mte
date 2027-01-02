@@ -269,6 +269,111 @@ pub fn reject_special_file(real: &Path, display_path: &str) -> Result<(), String
     Ok(())
 }
 
+/// Snapshot of a write target used to bind interactive approval to reviewed contents,
+/// target identity, and permissions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TargetState {
+    pub exists: bool,
+    pub len: u64,
+    pub sha256: String,
+    pub mode: u32,
+    pub readonly: bool,
+}
+
+impl TargetState {
+    pub fn absent() -> Self {
+        Self {
+            exists: false,
+            len: 0,
+            sha256: String::new(),
+            mode: 0,
+            readonly: false,
+        }
+    }
+}
+
+fn target_state_from_metadata(metadata: &fs::Metadata, bytes: &[u8]) -> TargetState {
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o7777
+    };
+    #[cfg(not(unix))]
+    let mode = 0u32;
+    TargetState {
+        exists: true,
+        len: bytes.len() as u64,
+        sha256: crate::privacy::sha256_hex(bytes),
+        mode,
+        readonly: metadata.permissions().readonly(),
+    }
+}
+
+/// Read a write target's exact bytes (when present) and capture its validated state.
+/// Missing targets return `(None, TargetState::absent())`; symlinks, directories and special
+/// nodes are refused before content is loaded.
+pub fn capture_target_state(
+    real: &Path,
+    display_path: &str,
+) -> Result<(Option<Vec<u8>>, TargetState), String> {
+    let metadata = match fs::symlink_metadata(real) {
+        Ok(metadata) => metadata,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((None, TargetState::absent()));
+        }
+        Err(err) => return Err(format!("cannot access {display_path}: {err}")),
+    };
+    let file_type = metadata.file_type();
+    if file_type.is_symlink() {
+        return Err(format!("refusing to follow symlink: {display_path}"));
+    }
+    if file_type.is_dir() {
+        return Err(format!(
+            "EISDIR: illegal operation on a directory, write '{}'",
+            real.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        if file_type.is_char_device()
+            || file_type.is_block_device()
+            || file_type.is_fifo()
+            || file_type.is_socket()
+        {
+            return Err(format!(
+                "blocked by policy: cannot access special device or IPC node ({display_path})"
+            ));
+        }
+    }
+    if !file_type.is_file() {
+        return Err(format!(
+            "blocked by policy: cannot write non-regular file ({display_path})"
+        ));
+    }
+    let bytes = fs::read(real).map_err(|err| format!("cannot read {display_path}: {err}"))?;
+    let state = target_state_from_metadata(&metadata, &bytes);
+    Ok((Some(bytes), state))
+}
+
+/// Revalidate the target against the reviewed state; any content, existence, or permission change
+/// invalidates the approval with `TARGET_CHANGED`.
+pub fn validate_target_state(
+    real: &Path,
+    display_path: &str,
+    expected: &TargetState,
+) -> Result<(), String> {
+    match capture_target_state(real, display_path) {
+        Ok((_bytes, current)) if current == *expected => Ok(()),
+        Ok(_) => Err(format!(
+            "TARGET_CHANGED: {display_path} changed after approval; nothing was written"
+        )),
+        Err(err) => Err(format!(
+            "TARGET_CHANGED: {display_path} is no longer safely writable ({err}); nothing was written"
+        )),
+    }
+}
+
 fn assert_unmoved(dir: &Path, real: &Path) -> Result<(), String> {
     match resolve_real_path(dir) {
         Ok(current) if same_path(&current, dir) => Ok(()),

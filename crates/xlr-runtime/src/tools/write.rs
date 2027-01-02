@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 use xlr_core::ToolSchema;
 
-use crate::guard::{real_target_in, replace_file};
-use crate::tools::str_arg;
+use crate::guard::{capture_target_state, real_target_in, replace_file, validate_target_state};
+use crate::tools::{PreparedFileMutation, str_arg};
 
 pub fn schema() -> ToolSchema {
     ToolSchema {
@@ -23,12 +23,79 @@ pub fn schema() -> ToolSchema {
     }
 }
 
-pub fn run_write(cwd: &Path, protected_paths: &[PathBuf], args: &Value) -> Result<String, String> {
+pub(crate) fn validate_args(args: &Value) -> Result<(), String> {
+    let _ = str_arg(args, "path")?;
+    let _ = str_arg(args, "content")?;
+    Ok(())
+}
+
+fn prepare_write_inner(
+    cwd: &Path,
+    protected_paths: &[PathBuf],
+    args: &Value,
+    require_preview: bool,
+) -> Result<PreparedFileMutation, String> {
     let path = str_arg(args, "path")?;
     let content = str_arg(args, "content")?;
     let real = real_target_in(cwd, &path, protected_paths)?;
-    let written = replace_file(&real, content.as_bytes())?;
-    Ok(format!("wrote {written} bytes to {path}"))
+    let (original_bytes, original) = capture_target_state(&real, &path)?;
+    let action = if original.exists {
+        "overwrite"
+    } else {
+        "create"
+    };
+    let preview_diff = match original_bytes {
+        Some(bytes) => match String::from_utf8(bytes) {
+            Ok(old_text) => crate::tools::edit::unified_diff_unbounded(&path, &old_text, &content),
+            Err(_) if require_preview => {
+                return Err(format!(
+                    "existing file {path} is not UTF-8 text; cannot display a safe preview"
+                ));
+            }
+            Err(_) => String::new(),
+        },
+        None => crate::tools::edit::unified_diff_unbounded(&path, "", &content),
+    };
+    let result = format!("wrote {} bytes to {path}", content.len());
+    Ok(PreparedFileMutation {
+        tool: "write",
+        display_path: path,
+        real_path: real,
+        original,
+        new_bytes: content.into_bytes(),
+        action,
+        preview_diff,
+        result,
+    })
+}
+
+pub(crate) fn prepare_write(
+    cwd: &Path,
+    protected_paths: &[PathBuf],
+    args: &Value,
+) -> Result<PreparedFileMutation, String> {
+    prepare_write_inner(cwd, protected_paths, args, true)
+}
+
+pub fn run_write(cwd: &Path, protected_paths: &[PathBuf], args: &Value) -> Result<String, String> {
+    let prepared = prepare_write_inner(cwd, protected_paths, args, false)?;
+    let rechecked = real_target_in(cwd, &prepared.display_path, protected_paths)?;
+    if rechecked != prepared.real_path {
+        return Err(format!(
+            "{}: the target changed during the write; nothing was written",
+            prepared.display_path
+        ));
+    }
+    validate_target_state(
+        &prepared.real_path,
+        &prepared.display_path,
+        &prepared.original,
+    )?;
+    let written = replace_file(&prepared.real_path, &prepared.new_bytes)?;
+    Ok(format!(
+        "wrote {written} bytes to {}",
+        prepared.display_path
+    ))
 }
 
 #[cfg(test)]
@@ -74,6 +141,93 @@ mod tests {
         assert_eq!(
             fs::read_to_string(cwd.join("nested/dir/note.txt")).unwrap(),
             "longer content"
+        );
+    }
+
+    #[test]
+    fn preview_diff_distinguishes_crlf_lf_and_trailing_newlines() {
+        let (_dir, cwd) = setup();
+
+        fs::write(cwd.join("file.txt"), "hello\r\n").unwrap();
+        let crlf_to_lf = prepare_write(
+            &cwd,
+            &[],
+            &json!({"path": "file.txt", "content": "hello\n"}),
+        )
+        .unwrap();
+        assert!(
+            !crlf_to_lf.preview_diff.is_empty(),
+            "{:?}",
+            crlf_to_lf.preview_diff
+        );
+        assert!(
+            crlf_to_lf.preview_diff.contains("-hello\r\n"),
+            "{:?}",
+            crlf_to_lf.preview_diff
+        );
+        assert!(
+            crlf_to_lf.preview_diff.contains("+hello\n"),
+            "{:?}",
+            crlf_to_lf.preview_diff
+        );
+
+        fs::write(cwd.join("file.txt"), "hello\n").unwrap();
+        let lf_to_crlf = prepare_write(
+            &cwd,
+            &[],
+            &json!({"path": "file.txt", "content": "hello\r\n"}),
+        )
+        .unwrap();
+        assert!(
+            !lf_to_crlf.preview_diff.is_empty(),
+            "{:?}",
+            lf_to_crlf.preview_diff
+        );
+        assert!(
+            lf_to_crlf.preview_diff.contains("-hello\n"),
+            "{:?}",
+            lf_to_crlf.preview_diff
+        );
+        assert!(
+            lf_to_crlf.preview_diff.contains("+hello\r\n"),
+            "{:?}",
+            lf_to_crlf.preview_diff
+        );
+
+        fs::write(cwd.join("file.txt"), "hello").unwrap();
+        let add_newline = prepare_write(
+            &cwd,
+            &[],
+            &json!({"path": "file.txt", "content": "hello\n"}),
+        )
+        .unwrap();
+        assert!(
+            add_newline
+                .preview_diff
+                .contains("-hello\n\\ No newline at end of file\n"),
+            "{:?}",
+            add_newline.preview_diff
+        );
+        assert!(
+            add_newline.preview_diff.contains("+hello\n"),
+            "{:?}",
+            add_newline.preview_diff
+        );
+
+        fs::write(cwd.join("file.txt"), "hello\n").unwrap();
+        let remove_newline =
+            prepare_write(&cwd, &[], &json!({"path": "file.txt", "content": "hello"})).unwrap();
+        assert!(
+            remove_newline.preview_diff.contains("-hello\n"),
+            "{:?}",
+            remove_newline.preview_diff
+        );
+        assert!(
+            remove_newline
+                .preview_diff
+                .contains("+hello\n\\ No newline at end of file\n"),
+            "{:?}",
+            remove_newline.preview_diff
         );
     }
 

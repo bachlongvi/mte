@@ -11,18 +11,23 @@ This roadmap tracks the shipped Rust binary separately from library code. A feat
 - [x] Global/project instructions, read-only memory indexes, and file-based skill discovery in the prompt.
 - [x] Locked Cargo checks, release builds and binary smoke tests on Linux, macOS, and Windows.
 
-## Rust libraries available, CLI integration pending
+## Available on `main` after v0.2.0
 
-- [x] Strict privacy policy loader and disclosure/persistence policy engine.
-- [x] Append-only JSONL session store, read-only v1 compatibility, and explicit library import to v2.
-- [x] Lazy stdio MCP client with project trust and filtered subprocess environment.
-- [x] Enforce privacy policy on the actual CLI read, persistence, and provider-disclosure paths. Verify denial and invalid-config paths end to end.
-- [x] Wire session saving and resume into the CLI, enforcing privacy and keeping v1 files read-only.
-- [x] Expose explicit MCP activation in the CLI with trust, approval, cancellation, and cleanup tested end to end. No subprocesses should start before activation.
+- [x] Enforce privacy policies before tool access, provider requests, and session writes in both CLI modes.
+- [x] Save append-only v2 sessions and resume by ID or latest session. Keep legacy v1 files read-only.
+- [x] Activate stdio MCP servers on demand with project trust, approval, cancellation, and cleanup.
+- [x] Switch profiles and models with `/provider` and `/model`. Resolve context windows from offline metadata and explicit overrides.
+- [x] Compact history automatically or with `/compact`, preserve tool/result pairs, and retry once after context overflow.
 
-## Follow-ups to scope separately
+## Proposed priorities
 
-- [x] Provide model/profile navigation and model metadata, with explicit override precedence.
-- [x] Bound long conversations and define compaction/recovery behavior, with offline regression fixtures.
+Keep one native binary and seven built-in tools. Prioritize changes that make everyday edits safer or reduce waiting and token use.
 
-See the [Rust architecture](architecture.md) for current boundaries and the [archive](archive/README.md) for earlier plans. Items from earlier releases are not commitments to reintroduce them.
+- [x] **P0 — Review before approval.** Show the full shell command and preview `edit` and `write` diffs before applying changes. Ask again if the target changes after preview.
+- [ ] **P1 — Safe undo.** Revert the agent's latest file edits without overwriting subsequent user changes. Respect privacy rules for any stored content.
+- [ ] **P1 — Detect stalled turns.** Stop repeated calls that return the same error without progress. Cover legitimate retries in tests.
+- [ ] **P1 — Measure performance.** Track release size, startup time, peak memory, and read/search latency on a representative repository. Verify that independent reads can overlap without delaying cancellation.
+- [ ] **P2 — Improve terminal navigation.** Explore slash-command completion, `@file` references, and offline configuration diagnostics.
+- [ ] **P2 — Simplify maintenance.** Separate terminal rendering from session control and split MCP and privacy code by responsibility as those modules change.
+
+See the [Rust architecture](architecture.md) for current behavior. Each proposed item needs a scoped plan before implementation.

@@ -26,8 +26,8 @@ use tokio_util::sync::CancellationToken;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 use xlr_core::{
-    Agent, AgentConfig, AgentEvent, ApproveFn, ContextBudget, Protocol, RunOutcome, ToolCall,
-    ToolExecutor, Usage, build_system_prompt,
+    Agent, AgentConfig, AgentEvent, ApprovalGrant, ApprovalPreview, ApproveFn, ContextBudget,
+    PreviewApprover, Protocol, RunOutcome, ToolCall, ToolExecutor, Usage, build_system_prompt,
 };
 use xlr_providers::{ProviderConfig, UnifiedProvider};
 use xlr_runtime::{
@@ -46,7 +46,7 @@ use crate::commands::{
 };
 use crate::md::{ControlFilter, MarkdownStream, sanitize_text};
 use crate::privacy::PrivacyProvider;
-use crate::sessions::{self, SessionPersistence};
+use crate::sessions::{self, SaveFailure, SaveOutcome, SessionPersistence};
 use crate::theme;
 
 const MAX_TAIL_LINE_LEN: usize = 8192;
@@ -123,7 +123,7 @@ impl ProviderSettings {
         }
     }
 
-    fn provider_config(&self, model: &str) -> ProviderConfig {
+    fn provider_config(&self, model: &str, max_output_tokens: Option<u64>) -> ProviderConfig {
         ProviderConfig {
             base_url: self.base_url.clone(),
             api_key: self.api_key.clone(),
@@ -133,6 +133,7 @@ impl ProviderSettings {
             auth_scheme: self.auth_scheme.clone(),
             headers: self.headers.clone(),
             extra_body: self.extra_body.clone(),
+            max_output_tokens,
             idle_timeout_ms: self.network.idle_timeout_ms,
             connect_timeout_ms: self.network.connect_timeout_ms,
             post_finish_drain_ms: self.network.post_finish_drain_ms,
@@ -148,11 +149,12 @@ impl ProviderSettings {
 fn build_privacy_provider(
     settings: &ProviderSettings,
     model: &str,
+    max_output_tokens: Option<u64>,
     privacy: &Arc<Mutex<PrivacySessionState>>,
     destination: Option<DestinationFingerprint>,
 ) -> Result<PrivacyProvider<UnifiedProvider>, String> {
-    let provider =
-        UnifiedProvider::new(settings.provider_config(model)).map_err(|err| err.to_string())?;
+    let provider = UnifiedProvider::new(settings.provider_config(model, max_output_tokens))
+        .map_err(|err| err.to_string())?;
     Ok(PrivacyProvider::new(provider, privacy.clone(), destination))
 }
 
@@ -189,6 +191,7 @@ struct Session {
     tools: ToolRuntime,
     agent: Agent,
     approver: ApproveFn,
+    preview_approver: Option<Arc<dyn PreviewApprover>>,
     always_approved: Arc<Mutex<HashSet<String>>>,
     usage: UsageTotals,
     privacy: Arc<Mutex<PrivacySessionState>>,
@@ -217,6 +220,7 @@ impl Session {
         provider: PrivacyProvider<UnifiedProvider>,
         tools: ToolRuntime,
         approver: ApproveFn,
+        preview_approver: Option<Arc<dyn PreviewApprover>>,
         always_approved: Arc<Mutex<HashSet<String>>>,
         plan_mode: bool,
         privacy: Arc<Mutex<PrivacySessionState>>,
@@ -228,6 +232,9 @@ impl Session {
         let mut agent = Agent::new(Some(system.clone()), agent_config.clone())
             .with_approval(approver.clone())
             .with_plan_mode(plan_mode);
+        if let Some(preview) = &preview_approver {
+            agent = agent.with_preview_approval(preview.clone());
+        }
         agent.set_context_budget(Some(context_budget_from(&model_metadata)));
         Self {
             cwd,
@@ -247,6 +254,7 @@ impl Session {
             tools,
             agent,
             approver,
+            preview_approver,
             always_approved,
             usage: UsageTotals::default(),
             privacy,
@@ -280,6 +288,9 @@ impl Session {
         self.persistence.detach_for_clear();
         let mut agent = Agent::new(Some(self.system.clone()), self.agent_config.clone())
             .with_approval(self.approver.clone());
+        if let Some(preview) = &self.preview_approver {
+            agent = agent.with_preview_approval(preview.clone());
+        }
         agent.set_context_budget(Some(context_budget_from(&self.model_metadata)));
         self.agent = agent;
         self.usage = UsageTotals::default();
@@ -291,7 +302,7 @@ impl Session {
         prompt: &str,
         cancel: &CancellationToken,
         emit: &mut dyn FnMut(AgentEvent),
-    ) -> RunOutcome {
+    ) -> (RunOutcome, Option<SaveFailure>) {
         let mut compaction: Option<(String, u64, u64)> = None;
         let outcome = {
             let forward = &mut *emit;
@@ -311,28 +322,36 @@ impl Session {
                 .run(prompt, &self.provider, &self.tools, cancel, &mut wrapped)
                 .await
         };
+        let mut save_warning = None;
         if !outcome.aborted {
             if let Some((summary, tokens_before, tokens_after)) = compaction {
-                if let Some(persisted_len) = self.persistence.record_compaction(
+                let saved = self.persistence.record_compaction(
                     self.agent.messages(),
                     &summary,
                     tokens_before,
                     tokens_after,
                     self.privacy.as_ref(),
-                ) {
+                );
+                if let Some(failure) = saved.failure() {
+                    save_warning = Some(failure.clone());
+                }
+                if let SaveOutcome::Saved(persisted_len) = saved {
                     self.persisted_len = persisted_len;
                 }
             } else {
                 let end = self.agent.messages().len();
                 let start = self.persisted_len.min(end);
                 let new_messages = self.agent.messages()[start..end].to_vec();
-                let committed = self
+                let saved = self
                     .persistence
                     .commit_turn(&new_messages, self.privacy.as_ref());
-                self.persisted_len += committed;
+                self.persisted_len += saved.saved();
+                if let Some(failure) = saved.failure() {
+                    save_warning = Some(failure.clone());
+                }
             }
         }
-        outcome
+        (outcome, save_warning)
     }
 
     fn resume(&mut self, id: &str) -> Result<String, String> {
@@ -530,20 +549,25 @@ async fn execute_compact_command(session: &mut Session, cancel: &CancellationTok
     match result {
         Ok(None) => commands::format_nothing_to_compact(),
         Ok(Some(outcome)) => {
-            if let Some(persisted_len) = session.persistence.record_compaction(
+            let saved = session.persistence.record_compaction(
                 session.agent.messages(),
                 &outcome.summary,
                 outcome.tokens_before,
                 outcome.tokens_after,
                 session.privacy.as_ref(),
-            ) {
+            );
+            if let SaveOutcome::Saved(persisted_len) = saved {
                 session.persisted_len = persisted_len;
             }
-            commands::format_compaction_result(
+            let mut text = commands::format_compaction_result(
                 outcome.tokens_before,
                 outcome.tokens_after,
                 outcome.used_fallback,
-            )
+            );
+            if let Some(failure) = saved.failure() {
+                text.push_str(&commands::format_save_warning(failure));
+            }
+            text
         }
         Err(err) => format!("compact failed: {}\n", clean_label(&err.to_string())),
     }
@@ -767,17 +791,22 @@ fn switch_provider(session: &mut Session, raw_name: &str) -> String {
     }
     let next_settings =
         ProviderSettings::from_profile(&profile, &session.provider_settings.network);
-    let next_provider =
-        match build_privacy_provider(&next_settings, &model, &session.privacy, next_dest.clone()) {
-            Ok(provider) => provider,
-            Err(err) => return format!("provider switch failed: {}\n", clean_label(&err)),
-        };
     let metadata = resolve_model_metadata_for(
         &model,
         session.cli_context_window,
         Some(&profile),
         session.env_context_window,
     );
+    let next_provider = match build_privacy_provider(
+        &next_settings,
+        &model,
+        metadata.max_output_tokens,
+        &session.privacy,
+        next_dest.clone(),
+    ) {
+        Ok(provider) => provider,
+        Err(err) => return format!("provider switch failed: {}\n", clean_label(&err)),
+    };
     session.model = model.clone();
     session.protocol = profile.protocol.as_str().to_string();
     session.provider_profile = Some(profile.name.clone());
@@ -853,21 +882,22 @@ fn switch_model(session: &mut Session, raw_name: &str) -> String {
             return format!("model switch denied: {}: {}\n", denial.code, denial.message);
         }
     }
-    let next_provider = match build_privacy_provider(
-        &session.provider_settings,
-        name,
-        &session.privacy,
-        next_dest.clone(),
-    ) {
-        Ok(provider) => provider,
-        Err(err) => return format!("model switch failed: {}\n", clean_label(&err)),
-    };
     let metadata = resolve_model_metadata_for(
         name,
         session.cli_context_window,
         session.current_profile(),
         session.env_context_window,
     );
+    let next_provider = match build_privacy_provider(
+        &session.provider_settings,
+        name,
+        metadata.max_output_tokens,
+        &session.privacy,
+        next_dest.clone(),
+    ) {
+        Ok(provider) => provider,
+        Err(err) => return format!("model switch failed: {}\n", clean_label(&err)),
+    };
     session.model = name.to_string();
     session.destination = next_dest;
     session.provider = next_provider;
@@ -1065,12 +1095,16 @@ pub async fn run_interactive(options: InteractiveOptions) -> i32 {
             persistence.attach_resumed(session);
         }
         let privacy = Arc::new(Mutex::new(privacy_state));
-        let provider =
-            match build_privacy_provider(&provider_settings, &model, &privacy, destination.clone())
-            {
-                Ok(provider) => provider,
-                Err(err) => return setup_error(&err, 1),
-            };
+        let provider = match build_privacy_provider(
+            &provider_settings,
+            &model,
+            model_metadata.max_output_tokens,
+            &privacy,
+            destination.clone(),
+        ) {
+            Ok(provider) => provider,
+            Err(err) => return setup_error(&err, 1),
+        };
         let api_key = api_key_option(&provider_settings.api_key);
         let tools = ToolRuntime::new(cwd.clone(), protected_paths, api_key)
             .with_privacy(privacy.clone())
@@ -1087,13 +1121,17 @@ pub async fn run_interactive(options: InteractiveOptions) -> i32 {
         let always_approved = Arc::new(Mutex::new(HashSet::new()));
         let approver: ApproveFn = if options.yes {
             Arc::new(|_, _| Ok(()))
-        } else if tty {
-            let always = always_approved.clone();
-            let router = router.clone();
-            let color = !theme::no_color(true);
-            Arc::new(move |call, _args| prompt_tty_approval(call, &always, &router, color))
         } else {
             Arc::new(|_, _| Err(crate::DENY_HINT.to_string()))
+        };
+        let preview_approver: Option<Arc<dyn PreviewApprover>> = if !options.yes && tty {
+            Some(Arc::new(TtyPreviewApprover {
+                always: always_approved.clone(),
+                router: router.clone(),
+                color: !theme::no_color(true),
+            }))
+        } else {
+            None
         };
         let mut session = Session::new(
             cwd,
@@ -1111,6 +1149,7 @@ pub async fn run_interactive(options: InteractiveOptions) -> i32 {
             provider,
             tools,
             approver,
+            preview_approver,
             always_approved,
             options.plan,
             privacy,
@@ -1859,34 +1898,127 @@ impl TtyControl {
     }
 }
 
+/// Unicode bidirectional formatting controls and BOM are invisible but can reorder or alter
+/// rendered text (Trojan Source); escape them alongside terminal controls.
+fn is_invisible_format_control(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061c}'
+            | '\u{200e}'
+            | '\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{feff}'
+    )
+}
+
+/// Escape terminal controls and invisible Unicode format controls while preserving line
+/// boundaries, tabs, and significant whitespace.
+fn escape_terminal_controls_preserve_layout(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\n' => out.push('\n'),
+            '\t' => out.push('\t'),
+            '\r' => out.push_str("\\r"),
+            c if c.is_control() || is_invisible_format_control(c) => {
+                let code = c as u32;
+                if code <= 0xff {
+                    out.push_str(&format!("\\x{code:02x}"));
+                } else {
+                    out.push_str(&format!("\\u{{{code:x}}}"));
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn format_approval_preview(preview: &ApprovalPreview) -> String {
+    let target = escape_terminal_controls_preserve_layout(&preview.target);
+    let action = escape_terminal_controls_preserve_layout(&preview.action);
+    let mut out = format!("file: {target}\nstatus: {action}");
+    if !preview.diff.is_empty() {
+        out.push('\n');
+        out.push_str(&escape_terminal_controls_preserve_layout(&preview.diff));
+    }
+    out
+}
+
+fn shell_command_preview(call: &ToolCall) -> String {
+    let raw = serde_json::from_str::<serde_json::Value>(&call.function.arguments)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("command")
+                .and_then(|command| command.as_str())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| call.function.arguments.clone());
+    escape_terminal_controls_preserve_layout(&raw)
+}
+
 /// Prompt inline in the TTY and block until the user chooses `y`, `n`/Esc/Ctrl+C, or `a`.
+///
+/// `Always` is returned as a grant; the agent commits it only after revalidating the prepared
+/// operation, so a stale approval can never leak a session-wide grant.
 fn prompt_tty_approval(
     call: &ToolCall,
+    preview: Option<&ApprovalPreview>,
+    stale: bool,
     always: &Mutex<HashSet<String>>,
     router: &ApprovalRouter,
     color: bool,
-) -> Result<(), String> {
+) -> Result<ApprovalGrant, String> {
     if router.is_aborted() {
         return Err("aborted".to_string());
     }
     let name = call.function.name.as_str();
-    if always
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .contains(name)
+    if stale {
+        always
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(name);
+    }
+    if !stale
+        && always
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains(name)
     {
         return if router.is_aborted() {
             Err("aborted".to_string())
         } else {
-            Ok(())
+            Ok(ApprovalGrant::Once)
         };
     }
     let detail = tool_arg_text(call);
     let prompt = format_approval_prompt(name, &detail, true, color);
+    let mut out = io::stdout();
+    if stale {
+        let target = preview
+            .map(|preview| preview.target.as_str())
+            .unwrap_or(name);
+        let target = escape_terminal_controls_preserve_layout(target);
+        let notice = format!(
+            "TARGET_CHANGED: {target} changed while awaiting approval; showing fresh preview"
+        );
+        let _ = write_crlf(&mut out, &format!("\n{notice}\n"));
+    }
+    if let Some(preview) = preview {
+        let block = format_approval_preview(preview);
+        let _ = write_crlf(&mut out, &format!("\n{block}\n"));
+    } else if name == "shell" {
+        let command = shell_command_preview(call);
+        let _ = write_crlf(&mut out, &format!("\ncommand:\n{command}\n"));
+    }
     let receiver = router.install();
     let _guard = ApprovalRouteGuard { router };
-    let mut out = io::stdout();
-    let _ = write_crlf(&mut out, &format!("\n{prompt} "));
+    if preview.is_none() && name != "shell" {
+        let _ = write_crlf(&mut out, "\n");
+    }
+    let _ = write_crlf(&mut out, &format!("{prompt} "));
     let choice = loop {
         match receiver.recv() {
             Ok(ApprovalInput::Cancelled) | Err(_) => {
@@ -1913,34 +2045,64 @@ fn prompt_tty_approval(
             if router.is_aborted() {
                 Err("aborted".to_string())
             } else {
-                Ok(())
+                Ok(ApprovalGrant::Once)
             }
         }
         ApprovalChoice::No => Err(String::new()),
         ApprovalChoice::Always => {
             if router.is_aborted() {
-                return Err("aborted".to_string());
-            }
-            always
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .insert(name.to_string());
-            if router.is_aborted() {
                 Err("aborted".to_string())
             } else {
-                Ok(())
+                Ok(ApprovalGrant::Always)
             }
         }
+    }
+}
+
+/// Interactive TTY approval hook. Session-wide `always` grants are committed only after the
+/// agent revalidates the prepared operation, and dropped on any `TARGET_CHANGED` invalidation.
+struct TtyPreviewApprover {
+    always: Arc<Mutex<HashSet<String>>>,
+    router: Arc<ApprovalRouter>,
+    color: bool,
+}
+
+impl PreviewApprover for TtyPreviewApprover {
+    fn approve(
+        &self,
+        call: &ToolCall,
+        _args: &serde_json::Value,
+        preview: Option<&ApprovalPreview>,
+        stale: bool,
+    ) -> Result<ApprovalGrant, String> {
+        prompt_tty_approval(call, preview, stale, &self.always, &self.router, self.color)
+    }
+
+    fn commit(&self, call: &ToolCall, grant: ApprovalGrant) {
+        if grant == ApprovalGrant::Always {
+            self.always
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(call.function.name.clone());
+        }
+    }
+
+    fn invalidate(&self, call: &ToolCall) {
+        self.always
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(call.function.name.as_str());
     }
 }
 
 /// Clean one-line approval prompt: `Allow <tool>: <detail>? [y/n/a]`.
 pub fn format_approval_prompt(tool: &str, detail: &str, alwaysable: bool, color: bool) -> String {
     let clean = |text: &str| {
-        sanitize_text(text)
+        let cleaned = sanitize_text(text)
             .split_whitespace()
             .collect::<Vec<_>>()
-            .join(" ")
+            .join(" ");
+        escape_terminal_controls_preserve_layout(&cleaned)
     };
     let tool = clean(tool);
     let detail = truncate_chars(&clean(detail), 60);
@@ -2175,6 +2337,15 @@ impl TurnUi {
         }
     }
 
+    fn write_warning(&mut self, failure: &SaveFailure) {
+        self.flush_markdown_line();
+        let text = sanitize_text(&failure.warning_text())
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        self.write_text(&format!("warning: {text}\n"));
+    }
+
     fn finish(&mut self) {
         self.sync_cols();
         let tail = self.md.flush();
@@ -2217,6 +2388,7 @@ fn format_tool_activity(call: &ToolCall) -> String {
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
+    let arg = escape_terminal_controls_preserve_layout(&arg);
     let arg = truncate_chars(&arg, 80);
     if arg.is_empty() {
         verb.to_string()
@@ -2410,7 +2582,7 @@ async fn run_line_turn(
     let cancel = CancellationToken::new();
     let mut ui = TurnUi::new(color, 80, false);
     let mut interrupted = false;
-    let _outcome = {
+    let (_outcome, save_warning) = {
         let mut emit = |event: AgentEvent| ui.handle_event(event);
         let turn = session.run_turn(prompt, &cancel, &mut emit);
         tokio::pin!(turn);
@@ -2426,6 +2598,9 @@ async fn run_line_turn(
             }
         }
     };
+    if let Some(failure) = &save_warning {
+        ui.write_warning(failure);
+    }
     ui.finish();
     session.usage.prompt = session.usage.prompt.saturating_add(ui.usage.prompt);
     session.usage.completion = session.usage.completion.saturating_add(ui.usage.completion);
@@ -2813,7 +2988,7 @@ async fn run_tty_turn(
         cancel.cancel();
     }
     let _ = guard.hide_cursor();
-    let outcome = {
+    let (outcome, save_warning) = {
         let mut emit = |event: AgentEvent| ui.handle_event(event);
         let turn = session.run_turn(prompt, &cancel, &mut emit);
         tokio::pin!(turn);
@@ -2835,7 +3010,7 @@ async fn run_tty_turn(
                             let clamped = clamp_terminal_cols(new_cols);
                             *cols = clamped;
                             live_for_select.store(clamped, Ordering::Relaxed);
-                        }
+                        },
                         Some(LoopEvent::Signal | LoopEvent::Eof) => {
                             exit_requested = true;
                             cancel.cancel();
@@ -2850,6 +3025,9 @@ async fn run_tty_turn(
     control.set_current_cancel(None);
     if control.signal_received() {
         exit_requested = true;
+    }
+    if let Some(failure) = &save_warning {
+        ui.write_warning(failure);
     }
     ui.finish();
     session.usage.prompt = session.usage.prompt.saturating_add(ui.usage.prompt);
@@ -3244,5 +3422,25 @@ mod tests {
         assert_eq!(label, "Running echo hi now next");
         assert!(!label.contains('\x1b'));
         assert!(!label.contains('\n'));
+    }
+
+    #[test]
+    fn preview_escape_preserves_layout_and_renders_controls_bidi_and_bom() {
+        let input = "line1\n\tindented\r\u{1b}[31m\u{0}\u{7}\u{85}\u{202e}rev\u{2066}iso\u{200f}rlm\u{061c}alm\u{feff}bom";
+        let escaped = escape_terminal_controls_preserve_layout(input);
+        assert_eq!(
+            escaped,
+            "line1\n\tindented\\r\\x1b[31m\\x00\\x07\\x85\\u{202e}rev\\u{2066}iso\\u{200f}rlm\\u{61c}alm\\u{feff}bom"
+        );
+        assert!(!escaped.contains('\u{1b}'));
+        assert!(!escaped.contains('\u{202e}'));
+        assert!(!escaped.contains('\u{feff}'));
+        for ch in [
+            '\u{061c}', '\u{200e}', '\u{200f}', '\u{202a}', '\u{202b}', '\u{202c}', '\u{202d}',
+            '\u{202e}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}', '\u{feff}',
+        ] {
+            let escaped = escape_terminal_controls_preserve_layout(&ch.to_string());
+            assert_eq!(escaped, format!("\\u{{{:x}}}", ch as u32));
+        }
     }
 }

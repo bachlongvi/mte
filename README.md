@@ -2,6 +2,8 @@
 
 A lean terminal coding agent written in Rust, distributed as a single native executable.
 
+Forked from [Pi](https://github.com/earendil-works/pi) and [FreeHand](https://github.com/microsoft/FreeHand).
+
 `xlr` speaks all four major streaming provider protocols natively (no provider SDKs):
 
 - OpenAI-compatible `/v1/chat/completions`
@@ -14,7 +16,9 @@ A lean terminal coding agent written in Rust, distributed as a single native exe
 - **Seven built-in tools**: `read`, `edit` (atomic multi-edit), `write`, `shell` (supervised process trees and filtered child environment), `search`, `glob`, and `web` (public HTTP(S) fetch, with DNS pinning and redirect checks).
 - **File-based context**: global and project `AGENTS.md`, a memory index, and skill discovery without additional tool schemas.
 - **Inline terminal UI**: native scrollback, incremental Markdown, live shell output, and terminal cleanup. Print mode supports plain text and newline-delimited JSON.
-- **Execution controls**: `/plan` blocks mutating calls even with `--yes`; TTY approvals or `--yes` are required to run them. Replies cut off by `length` or `content_filter` run no tools. These controls are [not a sandbox](docs/threat-model-safeguards.md).
+- **Sessions and context**: resume saved conversations by project, switch models or provider profiles, and compact long histories automatically or with `/compact`.
+- **Privacy and extensions**: privacy policies control access, storage, and disclosure. Optional stdio MCP servers start only on explicit activation; project servers require trust.
+- **Execution controls**: `/plan` blocks mutating calls even with `--yes`; TTY approvals show the full shell command or the exact edit/write diff and revalidate the target before applying (or `--yes` is required in automation). Replies cut off by `length` or `content_filter` run no tools. These controls are [not a sandbox](docs/threat-model-safeguards.md).
 
 ## Build & Install
 
@@ -44,32 +48,44 @@ xlr --config "$HOME/.config/xlr/provider.env"
 # One-shot print mode with a model override
 xlr --config "$HOME/.config/xlr/provider.env" -p --model "my-provider-model" "summarize this repository"
 xlr --config "$HOME/.config/xlr/provider.env" -p --json --plan "propose a refactor plan"
+# Continue the latest saved session in this directory
+xlr --config "$HOME/.config/xlr/provider.env" -c
 ```
 
-Interactive slash commands: `/help`, `/status`, `/sessions`, `/resume <id>`, `/clear`, `/plan [on|off]`, `/privacy`, `/mcp`, `/exit` (`/quit`). Use `--help` for all flags. **`/clear` resets plan mode and remembered approvals.** Run `/plan on` again if you want to stay read-only.
+### Working in a session
 
-Configuration precedence:
-1. `--config <file>` bypasses the provider profile store.
-2. The active profile in [`~/.xlr/providers.json`](docs/architecture.md#provider-profile-example) (schema v1, read-only). An installation `.env`, if present, supplies settings such as retries and reasoning display, not the profile's endpoint or request extras.
-3. Installation `.env` next to the executable or in its parent directory. Automatic discovery never loads the target project's `.env`.
+| Goal | Interactive commands |
+| --- | --- |
+| Inspect the current model, context usage, and permissions | `/status`, `/privacy`, `/mcp` |
+| Switch for this session without editing config files | `/provider <name>`, `/model <name>` |
+| Find or reopen a conversation | `/sessions`, `/resume <id>` |
+| Summarize older turns while keeping recent context | `/compact` |
+| Toggle read-only planning | `/plan on`, `/plan off` |
+| Start fresh or quit | `/clear`, `/exit` |
 
-**Current CLI limits:** conversation state is in memory. Privacy policies, persistent sessions, and explicit stdio MCP activation are active in the binary; there is no setup wizard, model picker, or context compaction.
+**`/clear` resets plan mode and remembered approvals.** Run `/plan on` again to stay read-only. Use `/help` for all commands and `xlr --help` for flags.
+
+By default, XLR saves conversations under `~/.xlr/sessions-v2/` when privacy policy permits. Use `--no-session` to disable saving, `--resume <id>` to reopen a specific session, or `--privacy` to enable privacy mode. If a session write fails, XLR keeps the answer and exit code, warns once (`warning` NDJSON event or stderr in plain print), suspends saving for that session handle until `/clear` or a successful resume, and shows `saving suspended` in `/status`. See [privacy policies](docs/architecture.md#privacy-policy-and-enforcement) and [MCP setup](docs/architecture.md#mcp-servers-stdio).
+
+### Configuration
+
+XLR selects a provider in this order:
+
+1. `--config <file>` bypasses the profile store and cannot be combined with `--profile`.
+2. `--profile <name>` selects a profile from [`~/.xlr/providers.json`](docs/architecture.md#provider-profile-example); otherwise XLR uses the active profile if set. An installation `.env` can still supply runtime settings such as retries.
+3. Without a selected profile, XLR looks for an installation `.env` next to the executable or in its parent directory. It never loads the target project's `.env` automatically.
+
+Set `XLR_HOME` to change the `~/.xlr` directory. Use `--model <name>` or `--context-window <tokens>` to override model defaults for a run. Profile `maxOutputTokens` and per-model `models.<model>.maxOutputTokens` control the wire generation limit; conflicting `extraBody` limit keys fail closed with `OUTPUT_LIMIT_CONFLICT` before any request.
 
 ## Workspace layout
 
 ```text
 crates/
-  xlr-core       Domain types, agent turn loop, policy gates, prompt builder, clipping
+  xlr-core       Domain types, agent turn loop, policy gates, prompt builder, clipping, compaction
   xlr-providers  Streaming HTTP/SSE transport, retries, redaction, 4 native adapters, UnifiedProvider
   xlr-runtime    Path guards, native process supervision, 7 tools, memory/skills, privacy, sessions, lazy stdio MCP
   xlr-cli        `xlr` binary: CLI flags, -p/--json print mode, incremental Markdown, inline TUI
 ```
-
-## References and design history
-
-The planning documents for the earlier TypeScript runtime named [Pi](https://github.com/earendil-works/pi) and [FreeHand](https://github.com/microsoft/FreeHand) as research references, and the v1 prompt rework was described as FreeHand-inspired. Its README described the inline-scrollback terminal interface as based on Vercel's [`fx`](https://fx.sh) coding agent harness. These are historical design notes, not claims of code reuse or a direct port.
-
-In the current Rust workspace, two Pi-style conventions remain: file-based skill discovery (`SKILL.md` directories and `<name>.md` files) in [`skills.rs`](crates/xlr-runtime/src/skills.rs) and the optional `edits[]` multi-edit form in [`edit.rs`](crates/xlr-runtime/src/tools/edit.rs). The current prompt builder is [`prompt.rs`](crates/xlr-core/src/prompt.rs), and the inline terminal UI is implemented natively in [`tui.rs`](crates/xlr-cli/src/tui.rs). Earlier plans and reports are preserved in the pre-cutover docs snapshot linked from the [archive index](docs/archive/README.md).
 
 ## Development
 
@@ -87,7 +103,7 @@ Install local Git hooks:
 git config core.hooksPath .githooks
 ```
 
-See the [architecture](docs/architecture.md), [Rust roadmap](docs/roadmap.md), and [review workflow](docs/review-workflow.md). [Release notes](CHANGELOG.md) and [archived designs](docs/archive/README.md) are separate from current instructions.
+See the [architecture](docs/architecture.md), [Rust roadmap](docs/roadmap.md), [review workflow](docs/review-workflow.md), and [release notes](CHANGELOG.md).
 
 ## License
 

@@ -37,6 +37,9 @@ pub struct ProviderConfig {
     pub auth_scheme: Option<String>,
     pub headers: BTreeMap<String, String>,
     pub extra_body: Map<String, Value>,
+    /// Resolved generation output limit from model metadata. `None` keeps the wire fallback
+    /// (`MAX_TOKENS`) and the legacy extra-body override behavior.
+    pub max_output_tokens: Option<u64>,
     pub idle_timeout_ms: Option<u64>,
     pub connect_timeout_ms: Option<u64>,
     pub post_finish_drain_ms: u64,
@@ -58,6 +61,7 @@ impl Default for ProviderConfig {
             auth_scheme: None,
             headers: BTreeMap::new(),
             extra_body: Map::new(),
+            max_output_tokens: None,
             idle_timeout_ms: Some(120_000),
             connect_timeout_ms: Some(120_000),
             post_finish_drain_ms: 2_000,
@@ -95,6 +99,76 @@ impl ProviderConfig {
     pub fn with_prompt_cache_key(mut self, key: impl Into<String>) -> Self {
         self.prompt_cache_key = Some(key.into());
         self
+    }
+
+    /// Wire generation cap: resolved metadata when present, otherwise the legacy 64,000 fallback.
+    pub fn resolved_output_tokens(&self) -> u64 {
+        self.max_output_tokens.unwrap_or(MAX_TOKENS)
+    }
+
+    /// Reject provider extras that would remove, duplicate, or override a resolved output limit.
+    pub fn validate_output_limit(&self) -> Result<(), String> {
+        let Some(limit) = self.max_output_tokens else {
+            return Ok(());
+        };
+        if limit == 0 {
+            return Err(
+                "INVALID_OUTPUT_LIMIT: resolved output limit must be a positive integer"
+                    .to_string(),
+            );
+        }
+        let mut conflicts: Vec<&str> = Vec::new();
+        match self.protocol {
+            Protocol::ChatCompletions => {
+                for key in ["max_tokens", "max_completion_tokens"] {
+                    if self.extra_body.contains_key(key) {
+                        conflicts.push(key);
+                    }
+                }
+            }
+            Protocol::Anthropic => {
+                if self.extra_body.contains_key("max_tokens") {
+                    conflicts.push("max_tokens");
+                }
+            }
+            Protocol::Responses => {
+                if self.extra_body.contains_key("max_output_tokens") {
+                    conflicts.push("max_output_tokens");
+                }
+            }
+            Protocol::Gemini => {
+                if let Some(value) = self.extra_body.get("generationConfig") {
+                    let sibling_only = value.as_object().is_some_and(|object| {
+                        !object.contains_key("maxOutputTokens")
+                            && !object.contains_key("max_output_tokens")
+                    });
+                    if !sibling_only {
+                        conflicts.push("generationConfig.maxOutputTokens");
+                    }
+                }
+                if let Some(value) = self.extra_body.get("generation_config") {
+                    let sibling_only = value.as_object().is_some_and(|object| {
+                        !object.contains_key("maxOutputTokens")
+                            && !object.contains_key("max_output_tokens")
+                    });
+                    if sibling_only {
+                        // `build_body` emits camelCase `generationConfig`; keeping both keys in one
+                        // JSON body duplicates the same Gemini config object on the wire.
+                        conflicts.push("generation_config");
+                    } else {
+                        conflicts.push("generation_config.maxOutputTokens");
+                    }
+                }
+            }
+        }
+        if conflicts.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "OUTPUT_LIMIT_CONFLICT: provider extras set {} but the resolved output limit is {limit}",
+                conflicts.join(", ")
+            ))
+        }
     }
 }
 
@@ -205,7 +279,10 @@ pub fn build_body(config: &ProviderConfig, request: &ChatRequest) -> Value {
         "stream_options".to_string(),
         json!({ "include_usage": true }),
     );
-    body.insert("max_tokens".to_string(), json!(MAX_TOKENS));
+    body.insert(
+        "max_tokens".to_string(),
+        json!(config.resolved_output_tokens()),
+    );
 
     const OWNED: [&str; 4] = ["model", "messages", "tools", "stream"];
     for (key, value) in &config.extra_body {
@@ -262,6 +339,9 @@ pub struct ChatCompletionsProvider {
 
 impl ChatCompletionsProvider {
     pub fn new(config: ProviderConfig) -> Result<Self, ProviderError> {
+        config
+            .validate_output_limit()
+            .map_err(ProviderError::failed)?;
         let redactor = Redactor::new(collect_secrets(&config));
         // The explicit header timeout in complete_turn covers connection setup and the response.
         let client = Client::builder().build().map_err(|err| {

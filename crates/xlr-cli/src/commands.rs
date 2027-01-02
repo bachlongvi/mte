@@ -1,6 +1,7 @@
 //! Pure interactive slash-command router, parser and formatters.
 
 use crate::md::sanitize_text;
+use crate::sessions::SaveFailure;
 use xlr_runtime::{SessionStorage, SessionSummary};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -333,6 +334,14 @@ pub fn format_plan_mode(enabled: bool) -> String {
 
 pub fn format_cleared() -> String {
     "session cleared\n".to_string()
+}
+
+pub fn format_save_warning(failure: &SaveFailure) -> String {
+    let text = sanitize_text(&failure.warning_text())
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!("warning: {text}\n")
 }
 
 pub fn format_nothing_to_compact() -> String {

@@ -1,5 +1,6 @@
 //! Turn loop, exact tool-call/tool-result invariant, and the Issue #121 truncation contract.
 
+use std::any::Any;
 use std::future::Future;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
@@ -107,6 +108,64 @@ pub trait ChatProvider {
 /// `Error: denied: <reason>`.
 pub type ApproveFn = Arc<dyn Fn(&ToolCall, &Value) -> Result<(), String> + Send + Sync>;
 
+/// Structured file preview attached to a TTY approval. The CLI owns its rendering.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApprovalPreview {
+    pub target: String,
+    /// `create` or `overwrite`.
+    pub action: String,
+    /// Full unified diff against the exact proposed bytes (never truncated).
+    pub diff: String,
+}
+
+/// Preview prepared by the executor and bound to the reviewed target/contents.
+pub struct PreparedApproval {
+    pub preview: ApprovalPreview,
+    /// Runtime-owned binding token validated before applying the approved mutation.
+    pub binding: Option<Arc<dyn Any + Send + Sync>>,
+}
+
+impl std::fmt::Debug for PreparedApproval {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreparedApproval")
+            .field("preview", &self.preview)
+            .field("has_binding", &self.binding.is_some())
+            .finish()
+    }
+}
+
+/// Decision returned by a preview-aware approval prompt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApprovalGrant {
+    /// Approve only this call.
+    Once,
+    /// Approve this call and remember the tool for the rest of the session.
+    Always,
+}
+
+/// Preview-aware approval hook for mutating tools. `stale` is true when a previous approval was
+/// invalidated because the target changed and a fresh preview/decision is required.
+///
+/// Implementations own the interactive prompt and any session-wide "always approve" state. The
+/// agent commits an `Always` grant only after `validate_prepared` succeeds, and invalidates any
+/// remembered grant when `TARGET_CHANGED` retracts an approval, so stale grants cannot leak.
+pub trait PreviewApprover: Send + Sync {
+    fn approve(
+        &self,
+        call: &ToolCall,
+        args: &Value,
+        preview: Option<&ApprovalPreview>,
+        stale: bool,
+    ) -> Result<ApprovalGrant, String>;
+
+    /// Called after the approved call passes `validate_prepared`.
+    fn commit(&self, _call: &ToolCall, _grant: ApprovalGrant) {}
+
+    /// Called when `validate_prepared` retracts an approval with `TARGET_CHANGED`, before any
+    /// retry preparation or prompt.
+    fn invalidate(&self, _call: &ToolCall) {}
+}
+
 const MAX_PARALLEL_READS: usize = 4;
 
 /// Tool executor. The agent owns ordering, argument parsing and result settlement.
@@ -147,6 +206,38 @@ pub trait ToolExecutor {
     /// running the tool.
     fn preflight(&self, _call: &ToolCall, _args: &Value) -> Result<(), String> {
         Ok(())
+    }
+
+    /// Optional preview preparation for preview-aware TTY approvals. Runs after preflight and
+    /// plan-mode checks, before any approval prompt or execution.
+    fn prepare_approval(
+        &self,
+        _call: &ToolCall,
+        _args: &Value,
+    ) -> Result<Option<PreparedApproval>, String> {
+        Ok(None)
+    }
+
+    /// Revalidate a prepared approval immediately before applying it. Returns a `TARGET_CHANGED`
+    /// error when the target/contents/permissions changed since preparation.
+    fn validate_prepared(
+        &self,
+        _call: &ToolCall,
+        _args: &Value,
+        _prepared: Option<&PreparedApproval>,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Execute a call with an approved binding, revalidating the reviewed target before applying.
+    fn execute_approved<'a>(
+        &'a self,
+        call: &'a ToolCall,
+        args: &'a Value,
+        cancel: &'a CancellationToken,
+        _prepared: Option<&'a PreparedApproval>,
+    ) -> Pin<Box<dyn Future<Output = ToolOutcome> + 'a>> {
+        self.execute(call, args, cancel)
     }
 }
 
@@ -190,6 +281,7 @@ pub struct Agent {
     messages: Vec<Message>,
     plan_mode: bool,
     approve: Option<ApproveFn>,
+    approve_preview: Option<Arc<dyn PreviewApprover>>,
     context_budget: Option<ContextBudget>,
 }
 
@@ -205,6 +297,7 @@ impl Agent {
             messages: Vec::new(),
             plan_mode: false,
             approve: None,
+            approve_preview: None,
             context_budget,
         }
     }
@@ -250,6 +343,16 @@ impl Agent {
 
     pub fn set_approval(&mut self, approve: Option<ApproveFn>) {
         self.approve = approve;
+    }
+
+    /// Install a preview-aware approval callback for mutating tools (TTY approvals).
+    pub fn with_preview_approval(mut self, approve: Arc<dyn PreviewApprover>) -> Self {
+        self.approve_preview = Some(approve);
+        self
+    }
+
+    pub fn set_preview_approval(&mut self, approve: Option<Arc<dyn PreviewApprover>>) {
+        self.approve_preview = approve;
     }
 
     /// Convenience constructor for both policy knobs at once (defaults: off / auto-approve).
@@ -708,18 +811,106 @@ impl Agent {
                     call_index += 1;
                     continue;
                 }
-                if tools.is_mutating(name)
-                    && let Some(approve) = &self.approve
-                    && let Err(reason) = check_approval(approve, call, &args)
-                {
-                    let message = if reason.starts_with("denied") {
-                        reason
-                    } else {
-                        format!("denied: {reason}")
-                    };
-                    settle_error(emit, &mut self.messages, call, message);
-                    call_index += 1;
-                    continue;
+                let mut approved_prepared: Option<PreparedApproval> = None;
+                if tools.is_mutating(name) {
+                    if let Some(approve) = &self.approve_preview {
+                        let mut stale = false;
+                        let mut approved = false;
+                        let mut stale_error: Option<String> = None;
+                        loop {
+                            if cancel.is_cancelled() {
+                                let result = "aborted".to_string();
+                                self.messages
+                                    .push(Message::tool(call.id.clone(), result.clone()));
+                                emit_event(
+                                    emit,
+                                    AgentEvent::ToolEnd {
+                                        call: call.clone(),
+                                        result,
+                                        error: true,
+                                    },
+                                );
+                                break;
+                            }
+                            let prepared = match tools.prepare_approval(call, &args) {
+                                Ok(prepared) => prepared,
+                                Err(message) => {
+                                    let message = match stale_error.take() {
+                                        Some(prior) => {
+                                            format!(
+                                                "{prior} (fresh preview unavailable: {message})"
+                                            )
+                                        }
+                                        None => message,
+                                    };
+                                    settle_error(emit, &mut self.messages, call, message);
+                                    break;
+                                }
+                            };
+                            let preview = prepared.as_ref().map(|value| &value.preview);
+                            let grant = match check_preview_approval(
+                                approve, call, &args, preview, stale,
+                            ) {
+                                Ok(grant) => grant,
+                                Err(reason) => {
+                                    let message = if reason.starts_with("denied") {
+                                        reason
+                                    } else {
+                                        format!("denied: {reason}")
+                                    };
+                                    settle_error(emit, &mut self.messages, call, message);
+                                    break;
+                                }
+                            };
+                            match tools.validate_prepared(call, &args, prepared.as_ref()) {
+                                Ok(()) => {
+                                    if cancel.is_cancelled() {
+                                        let result = "aborted".to_string();
+                                        self.messages
+                                            .push(Message::tool(call.id.clone(), result.clone()));
+                                        emit_event(
+                                            emit,
+                                            AgentEvent::ToolEnd {
+                                                call: call.clone(),
+                                                result,
+                                                error: true,
+                                            },
+                                        );
+                                        break;
+                                    }
+                                    approve.commit(call, grant);
+                                    approved_prepared = prepared;
+                                    approved = true;
+                                    break;
+                                }
+                                Err(message) if message.starts_with("TARGET_CHANGED") => {
+                                    approve.invalidate(call);
+                                    stale_error = Some(message);
+                                    stale = true;
+                                    continue;
+                                }
+                                Err(message) => {
+                                    settle_error(emit, &mut self.messages, call, message);
+                                    break;
+                                }
+                            }
+                        }
+                        if !approved {
+                            call_index += 1;
+                            continue;
+                        }
+                    } else if let Some(approve) = &self.approve
+                        && let Err(reason) = check_approval(approve, call, &args)
+                    {
+                        let message = if reason.starts_with("denied") {
+                            reason
+                        } else {
+                            format!("denied: {reason}")
+                        };
+                        settle_error(emit, &mut self.messages, call, message);
+                        call_index += 1;
+                        continue;
+                    }
                 }
                 if cancel.is_cancelled() {
                     let result = "aborted".to_string();
@@ -740,8 +931,12 @@ impl Agent {
                 let parallel = tools.is_read_only_parallel(name) && !tools.is_mutating(name);
                 if !parallel {
                     emit_event(emit, AgentEvent::ToolStart { call: call.clone() });
-                    let call_id = call.id.clone();
-                    let outcome = {
+                    let outcome = if let Some(prepared) = approved_prepared.as_ref() {
+                        tools
+                            .execute_approved(call, &args, cancel, Some(prepared))
+                            .await
+                    } else {
+                        let call_id = call.id.clone();
                         let mut on_output = |chunk: &str| {
                             emit_event(
                                 emit,
@@ -762,7 +957,9 @@ impl Agent {
 
                 // Collect the contiguous read-only run; parse/unknown errors or any other tool
                 // act as barriers and are handled in submission order by the next iteration.
-                let mut items: Vec<(&ToolCall, Value)> = vec![(call, args)];
+                // The first call was already preflighted above; every following call gets the same
+                // validation and preflight exactly once before any ToolStart or execution.
+                let mut items: Vec<(&ToolCall, Value, Option<String>)> = vec![(call, args, None)];
                 let mut next_index = call_index + 1;
                 while next_index < calls.len() {
                     let candidate = &calls[next_index];
@@ -777,29 +974,45 @@ impl Agent {
                     else {
                         break;
                     };
-                    items.push((candidate, candidate_args));
+                    let denied = tools.preflight(candidate, &candidate_args).err();
+                    items.push((candidate, candidate_args, denied));
                     next_index += 1;
                 }
                 // Box arguments so their addresses stay stable while futures borrow them.
-                let boxed: Vec<(&ToolCall, Box<Value>)> = items
+                let boxed: Vec<(&ToolCall, Box<Value>, Option<String>)> = items
                     .into_iter()
-                    .map(|(call, args)| (call, Box::new(args)))
+                    .map(|(call, args, denied)| (call, Box::new(args), denied))
                     .collect();
-                for (call, _) in &boxed {
-                    emit_event(
-                        emit,
-                        AgentEvent::ToolStart {
-                            call: (*call).clone(),
-                        },
-                    );
+                for (call, _, denied) in &boxed {
+                    if denied.is_none() {
+                        emit_event(
+                            emit,
+                            AgentEvent::ToolStart {
+                                call: (*call).clone(),
+                            },
+                        );
+                    }
                 }
-                let futures = boxed
+                let valid_indices: Vec<usize> = boxed
                     .iter()
-                    .map(|(call, args)| tools.execute(call, args.as_ref(), cancel))
+                    .enumerate()
+                    .filter_map(|(index, (_, _, denied))| denied.is_none().then_some(index))
+                    .collect();
+                let futures = valid_indices
+                    .iter()
+                    .map(|&index| {
+                        let (call, args, _) = &boxed[index];
+                        tools.execute(call, args.as_ref(), cancel)
+                    })
                     .collect::<Vec<_>>();
                 let outcomes = join_parallel(futures, cancel, MAX_PARALLEL_READS).await;
-                for ((call, _), outcome) in boxed.iter().zip(outcomes) {
-                    match outcome {
+                let mut outcomes = outcomes.into_iter();
+                for (call, _, denied) in &boxed {
+                    if let Some(message) = denied {
+                        settle_error(emit, &mut self.messages, call, message.clone());
+                        continue;
+                    }
+                    match outcomes.next().flatten() {
                         Some(outcome) => {
                             settle_outcome(emit, &mut self.messages, call, outcome);
                         }
@@ -905,6 +1118,29 @@ fn settle_outcome(
 fn check_approval(approve: &ApproveFn, call: &ToolCall, args: &Value) -> Result<(), String> {
     match catch_unwind(AssertUnwindSafe(|| approve(call, args))) {
         Ok(Ok(())) => Ok(()),
+        Ok(Err(reason)) => {
+            let reason = reason.trim();
+            if reason.is_empty() {
+                Err("the user declined to run this tool".to_string())
+            } else {
+                Err(reason.to_string())
+            }
+        }
+        Err(_) => Err("approval failed; the tool was not run".to_string()),
+    }
+}
+
+fn check_preview_approval(
+    approve: &Arc<dyn PreviewApprover>,
+    call: &ToolCall,
+    args: &Value,
+    preview: Option<&ApprovalPreview>,
+    stale: bool,
+) -> Result<ApprovalGrant, String> {
+    match catch_unwind(AssertUnwindSafe(|| {
+        approve.approve(call, args, preview, stale)
+    })) {
+        Ok(Ok(grant)) => Ok(grant),
         Ok(Err(reason)) => {
             let reason = reason.trim();
             if reason.is_empty() {
@@ -2099,6 +2335,249 @@ mod tests {
                 tool_result,
                 "Error: PRIVACY_BASH_BLOCKED: shell execution is blocked"
             );
+            assert!(
+                !events
+                    .iter()
+                    .any(|event| matches!(event, AgentEvent::ToolStart { .. }))
+            );
+        });
+    }
+
+    struct PreviewTools {
+        prepare_results: Mutex<VecDeque<Result<Option<PreparedApproval>, String>>>,
+        validate_result: Mutex<Result<(), String>>,
+        prepare_calls: AtomicUsize,
+        validate_calls: AtomicUsize,
+        execute_calls: AtomicUsize,
+    }
+
+    impl ToolExecutor for PreviewTools {
+        fn schemas(&self) -> Vec<ToolSchema> {
+            seven_schemas()
+        }
+
+        fn has_tool(&self, name: &str) -> bool {
+            seven_schemas().iter().any(|schema| schema.name == name)
+        }
+
+        fn execute<'a>(
+            &'a self,
+            _call: &'a ToolCall,
+            _args: &'a Value,
+            _cancel: &'a CancellationToken,
+        ) -> Pin<Box<dyn Future<Output = ToolOutcome> + 'a>> {
+            Box::pin(async move {
+                self.execute_calls.fetch_add(1, Ordering::SeqCst);
+                ToolOutcome::ok("edited")
+            })
+        }
+
+        fn prepare_approval(
+            &self,
+            _call: &ToolCall,
+            _args: &Value,
+        ) -> Result<Option<PreparedApproval>, String> {
+            self.prepare_calls.fetch_add(1, Ordering::SeqCst);
+            self.prepare_results
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(Ok(None))
+        }
+
+        fn validate_prepared(
+            &self,
+            _call: &ToolCall,
+            _args: &Value,
+            _prepared: Option<&PreparedApproval>,
+        ) -> Result<(), String> {
+            self.validate_calls.fetch_add(1, Ordering::SeqCst);
+            self.validate_result.lock().unwrap().clone()
+        }
+    }
+
+    fn prepared_preview(target: &str) -> PreparedApproval {
+        PreparedApproval {
+            preview: ApprovalPreview {
+                target: target.to_string(),
+                action: "overwrite".to_string(),
+                diff: "-alpha\n+beta\n".to_string(),
+            },
+            binding: None,
+        }
+    }
+
+    struct RecordingApprover {
+        decisions: Mutex<VecDeque<Result<ApprovalGrant, String>>>,
+        stale_flags: Mutex<Vec<bool>>,
+        committed: Mutex<Vec<(String, ApprovalGrant)>>,
+        invalidated: Mutex<Vec<String>>,
+        cancel_on_approve: Option<CancellationToken>,
+    }
+
+    impl RecordingApprover {
+        fn new(decisions: Vec<Result<ApprovalGrant, String>>) -> Self {
+            Self {
+                decisions: Mutex::new(decisions.into()),
+                stale_flags: Mutex::new(Vec::new()),
+                committed: Mutex::new(Vec::new()),
+                invalidated: Mutex::new(Vec::new()),
+                cancel_on_approve: None,
+            }
+        }
+
+        fn with_cancel(mut self, cancel: CancellationToken) -> Self {
+            self.cancel_on_approve = Some(cancel);
+            self
+        }
+    }
+
+    impl PreviewApprover for RecordingApprover {
+        fn approve(
+            &self,
+            _call: &ToolCall,
+            _args: &Value,
+            _preview: Option<&ApprovalPreview>,
+            stale: bool,
+        ) -> Result<ApprovalGrant, String> {
+            self.stale_flags.lock().unwrap().push(stale);
+            if let Some(cancel) = &self.cancel_on_approve {
+                cancel.cancel();
+            }
+            self.decisions
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(Ok(ApprovalGrant::Once))
+        }
+
+        fn commit(&self, call: &ToolCall, grant: ApprovalGrant) {
+            self.committed
+                .lock()
+                .unwrap()
+                .push((call.function.name.clone(), grant));
+        }
+
+        fn invalidate(&self, call: &ToolCall) {
+            self.invalidated
+                .lock()
+                .unwrap()
+                .push(call.function.name.clone());
+        }
+    }
+
+    #[test]
+    fn preview_target_changed_then_prepare_failure_preserves_error_and_invalidates_always() {
+        block_on(async {
+            let provider = FakeProvider::new(vec![
+                Ok(reply(
+                    None,
+                    vec![ToolCall::new(
+                        "c_edit",
+                        "edit",
+                        r#"{"path":"a.txt","old_text":"alpha","new_text":"beta"}"#,
+                    )],
+                    FinishReason::ToolCalls,
+                    None,
+                )),
+                Ok(reply(Some("done"), vec![], FinishReason::Stop, None)),
+            ]);
+            let tools = PreviewTools {
+                prepare_results: Mutex::new(
+                    vec![
+                        Ok(Some(prepared_preview("a.txt"))),
+                        Err("PREVIEW_UNAVAILABLE: old_text not found".to_string()),
+                    ]
+                    .into(),
+                ),
+                validate_result: Mutex::new(Err(
+                    "TARGET_CHANGED: a.txt changed after approval; nothing was written".to_string(),
+                )),
+                prepare_calls: AtomicUsize::new(0),
+                validate_calls: AtomicUsize::new(0),
+                execute_calls: AtomicUsize::new(0),
+            };
+            let approver = Arc::new(RecordingApprover::new(vec![Ok(ApprovalGrant::Always)]));
+            let mut agent =
+                Agent::new(None, AgentConfig::default()).with_preview_approval(approver.clone());
+            let cancel = CancellationToken::new();
+            let mut events = Vec::new();
+            let outcome = agent
+                .run("go", &provider, &tools, &cancel, &mut |e| events.push(e))
+                .await;
+            assert!(!outcome.aborted);
+            assert!(validate_pairing(agent.messages()).is_ok());
+            assert_eq!(tools.prepare_calls.load(Ordering::SeqCst), 2);
+            assert_eq!(tools.validate_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(tools.execute_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(*approver.stale_flags.lock().unwrap(), vec![false]);
+            assert!(approver.committed.lock().unwrap().is_empty());
+            assert_eq!(*approver.invalidated.lock().unwrap(), vec!["edit"]);
+            let result = agent
+                .messages()
+                .iter()
+                .find(|message| message.role == Role::Tool)
+                .unwrap()
+                .content_text()
+                .to_string();
+            assert!(result.starts_with("Error: TARGET_CHANGED:"), "{result}");
+            assert!(result.contains("PREVIEW_UNAVAILABLE"), "{result}");
+            assert!(
+                !events
+                    .iter()
+                    .any(|event| matches!(event, AgentEvent::ToolStart { .. }))
+            );
+        });
+    }
+
+    #[test]
+    fn preview_retry_loop_settles_aborted_when_cancelled_after_target_changed() {
+        block_on(async {
+            let provider = FakeProvider::new(vec![Ok(reply(
+                None,
+                vec![ToolCall::new(
+                    "c_edit",
+                    "edit",
+                    r#"{"path":"a.txt","old_text":"alpha","new_text":"beta"}"#,
+                )],
+                FinishReason::ToolCalls,
+                None,
+            ))]);
+            let tools = PreviewTools {
+                prepare_results: Mutex::new(vec![Ok(Some(prepared_preview("a.txt")))].into()),
+                validate_result: Mutex::new(Err(
+                    "TARGET_CHANGED: a.txt changed after approval; nothing was written".to_string(),
+                )),
+                prepare_calls: AtomicUsize::new(0),
+                validate_calls: AtomicUsize::new(0),
+                execute_calls: AtomicUsize::new(0),
+            };
+            let cancel = CancellationToken::new();
+            let approver = Arc::new(
+                RecordingApprover::new(vec![Ok(ApprovalGrant::Always)]).with_cancel(cancel.clone()),
+            );
+            let mut agent =
+                Agent::new(None, AgentConfig::default()).with_preview_approval(approver.clone());
+            let mut events = Vec::new();
+            let outcome = agent
+                .run("go", &provider, &tools, &cancel, &mut |e| events.push(e))
+                .await;
+            assert!(outcome.aborted);
+            assert!(validate_pairing(agent.messages()).is_ok());
+            assert_eq!(tools.prepare_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(tools.validate_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(tools.execute_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(*approver.stale_flags.lock().unwrap(), vec![false]);
+            assert!(approver.committed.lock().unwrap().is_empty());
+            assert_eq!(*approver.invalidated.lock().unwrap(), vec!["edit"]);
+            let result = agent
+                .messages()
+                .iter()
+                .find(|message| message.role == Role::Tool)
+                .unwrap()
+                .content_text()
+                .to_string();
+            assert_eq!(result, "aborted");
             assert!(
                 !events
                     .iter()

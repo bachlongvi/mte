@@ -20,12 +20,14 @@ Build a minimal terminal coding agent: one native binary, reliable in real-world
 
 ## Workspace boundaries
 
-- `crates/xlr-core`: UI- and OS-independent domain types, turn loop (`Agent`), `/plan` + approval gates, prompt builder, clipping. The loop never prints or renders; it emits `AgentEvent`s and requests approval through a callback. Every tool call receives exactly one ordered result (including on abort, parse failure, denial, or `length`/`content_filter` truncation, which executes zero calls).
+- `crates/xlr-core`: UI- and OS-independent domain types, turn loop (`Agent`), `/plan` + approval gates, prompt builder, clipping, context budgeting, compaction, and overflow recovery. The loop never prints or renders; it emits `AgentEvent`s and requests approval through a callback. Every tool call receives exactly one ordered result (including on abort, parse failure, denial, or `length`/`content_filter` truncation, which executes zero calls).
 - `crates/xlr-providers`: native streaming adapters (`chat-completions`, `responses`, `anthropic`, `gemini`) and `UnifiedProvider`. Select the protocol in the profile or with `API_PROTOCOL` in an env file, never from model names. No provider SDKs. Retry only HTTP `{408, 429, 502, 503, 504, 529}` and non-timeout send failures before streaming (never HTTP 500 or connect timeouts); redact secrets before clipping.
-- `crates/xlr-runtime`: canonical path guards, native process supervision (POSIX process groups / Windows Kill-On-Close Job Objects), 7 built-in tools (`read`, `edit`, `write`, `shell`, `search`, `glob`, `web`), memory & skills indexers, fail-closed `privacy.rs`, append-only JSONL `session.rs`, and lazy stdio-only `mcp.rs`. Never read target `<cwd>/.env`.
-- `crates/xlr-cli`: `xlr` binary wiring CLI flags, `-p`/`--json` print mode, incremental streaming Markdown (`md.rs`), and inline non-alt-screen TUI (`tui.rs`). Privacy, persistent sessions, and MCP are library modules, not active CLI features.
+- `crates/xlr-runtime`: canonical path guards, native process supervision (POSIX process groups / Windows Kill-On-Close Job Objects), 7 built-in tools (`read`, `edit`, `write`, `shell`, `search`, `glob`, `web`), memory & skills indexers, offline model metadata (`models.rs`), fail-closed `privacy.rs`, append-only JSONL `session.rs`, and lazy stdio-only `mcp.rs`. Never read target `<cwd>/.env`.
+- `crates/xlr-cli`: `xlr` binary wiring CLI flags, `-p`/`--json` print mode, incremental streaming Markdown (`md.rs`), and inline non-alt-screen TUI (`tui.rs`). Both print and interactive modes enforce privacy, persist and resume sessions, load MCP definitions without starting servers, and compact long conversations. Interactive `/provider` and `/model` switches update the context budget without writing profiles; `/compact` requests compaction on demand.
 
 Keep provider-specific request shapes and opaque reasoning data within the relevant protocol. Provider extras must not override fields owned by the adapter. Specify context-budget defaults, metadata sources, and override precedence when a feature changes them.
+
+Preserve the [runtime safeguards](docs/architecture.md#tools-and-safety-boundaries) in both CLI modes. `/plan` blocks mutating tools even with `--yes`. Check privacy before sending turns or compaction requests and before persisting session data. Never restore ephemeral grants on resume. Require project trust before starting project MCP servers and shut down active servers on exit.
 
 ## Roles and decision authority
 
@@ -37,7 +39,7 @@ Keep provider-specific request shapes and opaque reasoning data within the relev
 
 - Read [the review workflow](docs/review-workflow.md) before planning a feature, reviewing a PR, or preparing a merge. Review the exact PR head in a separate worktree and give a reproduction, file/line, and root cause for each blocker.
 - Before approving a merge, launch the release binary built from the exact PR head, interact with it through the terminal, and capture [hands-on product evidence](docs/review-workflow.md#hands-on-product-verification). Passing CI alone does not satisfy this gate.
-- Keep [the architecture](docs/architecture.md) and [Rust roadmap](docs/roadmap.md) in sync with the code. Tick a roadmap item in the PR that makes it testable through its intended entry point. Use the [archive index](docs/archive/README.md) for historical designs only.
+- Keep the [README](README.md), [architecture](docs/architecture.md), and [Rust roadmap](docs/roadmap.md) in sync with CLI help and behavior. Tick a roadmap item in the PR that makes it testable through its intended entry point.
 - Never commit hardcoded `sk-...` literals in tests (Gitleaks scans full PR commit history).
 - Keep all `#[cfg(unix)]` / `#[cfg(windows)]` / `#[cfg(target_vendor = "apple")]` boundaries clean for 3-OS CI (`ubuntu-latest`, `macos-15-intel`, `windows-latest`).
 
