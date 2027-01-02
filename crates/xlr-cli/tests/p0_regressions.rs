@@ -248,3 +248,158 @@ fn p0_interrupted_append_repairs_and_continues_twice_then_reopens_by_id() {
     let v2_dir = xlr_runtime::session_v2_dir(&cwd, &xlr_dir);
     assert_eq!(jsonl_files(&v2_dir).len(), 1);
 }
+
+#[test]
+fn p0_session_create_failure_is_a_warning_and_keeps_the_turn_successful() {
+    let server = FakeServer::start(|_req, _| {
+        ResponseSpec::sse(vec![
+            text_delta("visible answer"),
+            finish_chunk("stop"),
+            done_line(),
+        ])
+    });
+    let sandbox = Sandbox::new(&server.base_url(), &[]);
+    fs::create_dir_all(sandbox.home.join(".xlr")).unwrap();
+    fs::write(sandbox.home.join(".xlr").join("sessions-v2"), "blocked").unwrap();
+
+    let plain = run_cli(
+        &sandbox,
+        &[
+            "--config",
+            sandbox.config_str(),
+            "-p",
+            "secret prompt contents",
+        ],
+        None,
+    );
+    assert!(
+        plain.status.success(),
+        "exit={:?} stderr={}",
+        plain.status.code(),
+        String::from_utf8_lossy(&plain.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&plain.stdout), "visible answer\n");
+    let stderr = String::from_utf8_lossy(&plain.stderr);
+    assert!(stderr.contains("SESSION_SAVE_FAILED"), "{stderr}");
+    assert!(stderr.contains("create"), "{stderr}");
+    assert!(stderr.contains("/clear"), "{stderr}");
+    assert!(!stderr.contains("secret prompt contents"), "{stderr}");
+    assert_eq!(server.request_count(), 1);
+
+    let json_output = run_cli(
+        &sandbox,
+        &[
+            "--config",
+            sandbox.config_str(),
+            "-p",
+            "--json",
+            "secret prompt contents",
+        ],
+        None,
+    );
+    assert!(
+        json_output.status.success(),
+        "exit={:?} stderr={}",
+        json_output.status.code(),
+        String::from_utf8_lossy(&json_output.stderr)
+    );
+    assert!(json_output.stderr.is_empty());
+    let events = parse_ndjson(&String::from_utf8_lossy(&json_output.stdout));
+    let types: Vec<&str> = events
+        .iter()
+        .filter_map(|event| event["type"].as_str())
+        .collect();
+    assert_eq!(types, vec!["text", "warning", "result"], "{events:?}");
+    let warning = &events[1];
+    assert_eq!(warning["code"], "SESSION_SAVE_FAILED");
+    assert_eq!(warning["operation"], "create");
+    assert!(warning["hint"].as_str().unwrap().contains("/resume"));
+    let warning_message = warning["message"].as_str().unwrap();
+    assert!(warning_message.contains("SESSION_SAVE_FAILED"));
+    assert!(warning_message.contains("create"));
+    assert!(!warning_message.contains("secret prompt contents"));
+    assert_eq!(result_event(&events)["ok"], true);
+    assert_eq!(result_event(&events)["exitCode"], 0);
+    assert_eq!(result_event(&events)["text"], "visible answer");
+    assert_eq!(server.request_count(), 2);
+}
+
+#[test]
+fn p0_intentional_skips_emit_no_session_warning() {
+    let server = FakeServer::start(|_req, _| {
+        ResponseSpec::sse(vec![
+            text_delta("answer"),
+            finish_chunk("stop"),
+            done_line(),
+        ])
+    });
+    let sandbox = Sandbox::new(&server.base_url(), &[]);
+    let no_session = run_cli(
+        &sandbox,
+        &[
+            "--config",
+            sandbox.config_str(),
+            "-p",
+            "--json",
+            "--no-session",
+            "hello",
+        ],
+        None,
+    );
+    assert!(no_session.status.success());
+    let events = parse_ndjson(&String::from_utf8_lossy(&no_session.stdout));
+    assert!(
+        !events.iter().any(|event| event["type"] == "warning"),
+        "{events:?}"
+    );
+    assert!(no_session.stderr.is_empty());
+
+    let failing = FakeServer::start(|_req, _| ResponseSpec::raw(500, "text/plain", "boom"));
+    let failed_sandbox = Sandbox::new(&failing.base_url(), &[]);
+    let unanswered = run_cli(
+        &failed_sandbox,
+        &[
+            "--config",
+            failed_sandbox.config_str(),
+            "-p",
+            "--json",
+            "unanswered",
+        ],
+        None,
+    );
+    assert_eq!(unanswered.status.code(), Some(1));
+    let events = parse_ndjson(&String::from_utf8_lossy(&unanswered.stdout));
+    assert!(
+        !events.iter().any(|event| event["type"] == "warning"),
+        "{events:?}"
+    );
+}
+
+#[test]
+fn p0_interactive_save_suspends_until_clear_and_status_reports_it() {
+    let server = FakeServer::start(|_req, index| {
+        let answer = format!("interactive-{index}");
+        ResponseSpec::sse(vec![text_delta(&answer), finish_chunk("stop"), done_line()])
+    });
+    let sandbox = Sandbox::new(&server.base_url(), &[]);
+    fs::create_dir_all(sandbox.home.join(".xlr")).unwrap();
+    fs::write(sandbox.home.join(".xlr").join("sessions-v2"), "blocked").unwrap();
+    let input = "first\n/status\n/clear\nsecond\n/status\n/exit\n";
+    let output = run_cli(&sandbox, &["--config", sandbox.config_str()], Some(input));
+    assert!(
+        output.status.success(),
+        "exit={:?} stderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(
+        stdout.matches("SESSION_SAVE_FAILED").count(),
+        2,
+        "one warning per attempted handle after failure or /clear: {stdout}"
+    );
+    assert_eq!(stdout.matches("saving suspended").count(), 2, "{stdout}");
+    assert!(stdout.contains("interactive-0"), "{stdout}");
+    assert!(stdout.contains("interactive-1"), "{stdout}");
+    assert_eq!(server.request_count(), 2);
+}

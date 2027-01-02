@@ -46,7 +46,7 @@ use crate::commands::{
 };
 use crate::md::{ControlFilter, MarkdownStream, sanitize_text};
 use crate::privacy::PrivacyProvider;
-use crate::sessions::{self, SessionPersistence};
+use crate::sessions::{self, SaveFailure, SaveOutcome, SessionPersistence};
 use crate::theme;
 
 const MAX_TAIL_LINE_LEN: usize = 8192;
@@ -291,7 +291,7 @@ impl Session {
         prompt: &str,
         cancel: &CancellationToken,
         emit: &mut dyn FnMut(AgentEvent),
-    ) -> RunOutcome {
+    ) -> (RunOutcome, Option<SaveFailure>) {
         let mut compaction: Option<(String, u64, u64)> = None;
         let outcome = {
             let forward = &mut *emit;
@@ -311,28 +311,36 @@ impl Session {
                 .run(prompt, &self.provider, &self.tools, cancel, &mut wrapped)
                 .await
         };
+        let mut save_warning = None;
         if !outcome.aborted {
             if let Some((summary, tokens_before, tokens_after)) = compaction {
-                if let Some(persisted_len) = self.persistence.record_compaction(
+                let saved = self.persistence.record_compaction(
                     self.agent.messages(),
                     &summary,
                     tokens_before,
                     tokens_after,
                     self.privacy.as_ref(),
-                ) {
+                );
+                if let Some(failure) = saved.failure() {
+                    save_warning = Some(failure.clone());
+                }
+                if let SaveOutcome::Saved(persisted_len) = saved {
                     self.persisted_len = persisted_len;
                 }
             } else {
                 let end = self.agent.messages().len();
                 let start = self.persisted_len.min(end);
                 let new_messages = self.agent.messages()[start..end].to_vec();
-                let committed = self
+                let saved = self
                     .persistence
                     .commit_turn(&new_messages, self.privacy.as_ref());
-                self.persisted_len += committed;
+                self.persisted_len += saved.saved();
+                if let Some(failure) = saved.failure() {
+                    save_warning = Some(failure.clone());
+                }
             }
         }
-        outcome
+        (outcome, save_warning)
     }
 
     fn resume(&mut self, id: &str) -> Result<String, String> {
@@ -530,20 +538,25 @@ async fn execute_compact_command(session: &mut Session, cancel: &CancellationTok
     match result {
         Ok(None) => commands::format_nothing_to_compact(),
         Ok(Some(outcome)) => {
-            if let Some(persisted_len) = session.persistence.record_compaction(
+            let saved = session.persistence.record_compaction(
                 session.agent.messages(),
                 &outcome.summary,
                 outcome.tokens_before,
                 outcome.tokens_after,
                 session.privacy.as_ref(),
-            ) {
+            );
+            if let SaveOutcome::Saved(persisted_len) = saved {
                 session.persisted_len = persisted_len;
             }
-            commands::format_compaction_result(
+            let mut text = commands::format_compaction_result(
                 outcome.tokens_before,
                 outcome.tokens_after,
                 outcome.used_fallback,
-            )
+            );
+            if let Some(failure) = saved.failure() {
+                text.push_str(&commands::format_save_warning(failure));
+            }
+            text
         }
         Err(err) => format!("compact failed: {}\n", clean_label(&err.to_string())),
     }
@@ -2175,6 +2188,15 @@ impl TurnUi {
         }
     }
 
+    fn write_warning(&mut self, failure: &SaveFailure) {
+        self.flush_markdown_line();
+        let text = sanitize_text(&failure.warning_text())
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        self.write_text(&format!("warning: {text}\n"));
+    }
+
     fn finish(&mut self) {
         self.sync_cols();
         let tail = self.md.flush();
@@ -2410,7 +2432,7 @@ async fn run_line_turn(
     let cancel = CancellationToken::new();
     let mut ui = TurnUi::new(color, 80, false);
     let mut interrupted = false;
-    let _outcome = {
+    let (_outcome, save_warning) = {
         let mut emit = |event: AgentEvent| ui.handle_event(event);
         let turn = session.run_turn(prompt, &cancel, &mut emit);
         tokio::pin!(turn);
@@ -2426,6 +2448,9 @@ async fn run_line_turn(
             }
         }
     };
+    if let Some(failure) = &save_warning {
+        ui.write_warning(failure);
+    }
     ui.finish();
     session.usage.prompt = session.usage.prompt.saturating_add(ui.usage.prompt);
     session.usage.completion = session.usage.completion.saturating_add(ui.usage.completion);
@@ -2813,7 +2838,7 @@ async fn run_tty_turn(
         cancel.cancel();
     }
     let _ = guard.hide_cursor();
-    let outcome = {
+    let (outcome, save_warning) = {
         let mut emit = |event: AgentEvent| ui.handle_event(event);
         let turn = session.run_turn(prompt, &cancel, &mut emit);
         tokio::pin!(turn);
@@ -2835,7 +2860,7 @@ async fn run_tty_turn(
                             let clamped = clamp_terminal_cols(new_cols);
                             *cols = clamped;
                             live_for_select.store(clamped, Ordering::Relaxed);
-                        }
+                        },
                         Some(LoopEvent::Signal | LoopEvent::Eof) => {
                             exit_requested = true;
                             cancel.cancel();
@@ -2850,6 +2875,9 @@ async fn run_tty_turn(
     control.set_current_cancel(None);
     if control.signal_received() {
         exit_requested = true;
+    }
+    if let Some(failure) = &save_warning {
+        ui.write_warning(failure);
     }
     ui.finish();
     session.usage.prompt = session.usage.prompt.saturating_add(ui.usage.prompt);

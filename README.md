@@ -65,7 +65,7 @@ xlr --config "$HOME/.config/xlr/provider.env" -c
 
 **`/clear` resets plan mode and remembered approvals.** Run `/plan on` again to stay read-only. Use `/help` for all commands and `xlr --help` for flags.
 
-By default, XLR saves conversations under `~/.xlr/sessions-v2/` when privacy policy permits. Use `--no-session` to disable saving, `--resume <id>` to reopen a specific session, or `--privacy` to enable privacy mode. See [privacy policies](docs/architecture.md#privacy-policy-and-enforcement) and [MCP setup](docs/architecture.md#mcp-servers-stdio).
+By default, XLR saves conversations under `~/.xlr/sessions-v2/` when privacy policy permits. Use `--no-session` to disable saving, `--resume <id>` to reopen a specific session, or `--privacy` to enable privacy mode. If a session write fails, XLR keeps the answer and exit code, warns once (`warning` NDJSON event or stderr in plain print), suspends saving for that session handle until `/clear` or a successful resume, and shows `saving suspended` in `/status`. See [privacy policies](docs/architecture.md#privacy-policy-and-enforcement) and [MCP setup](docs/architecture.md#mcp-servers-stdio).
 
 ### Configuration
 
