@@ -1,0 +1,47 @@
+name: Benchmark Baseline
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "43 4 * * 1" # Weekly Monday 04:43 UTC
+
+permissions: { contents: read }
+
+jobs:
+  bench:
+    name: Offline release benchmark (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions: { contents: read }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Prepare Rust toolchain
+        shell: bash
+        run: |
+          rustc --version
+          cargo --version
+      - name: Build release binary
+        shell: bash
+        run: cargo build --locked --workspace --release
+      - name: Run offline benchmark harness
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo run --locked --release --example bench_baseline -- \
+            --binary target/release/xlr \
+            --json-out bench-report.json \
+            --md-out bench-report.md
+      - name: Publish Markdown summary
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat bench-report.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload benchmark reports
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: xlr-bench-baseline-${{ github.run_id }}
+          path: |
+            bench-report.json
+            bench-report.md
+          if-no-files-found: error
+          retention-days: 30
