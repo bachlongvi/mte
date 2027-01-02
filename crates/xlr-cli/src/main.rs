@@ -55,8 +55,9 @@ options:
   -c, --continue       Resume the newest saved session for this directory
 
 Without --print, xlr runs an inline interactive REPL on a TTY (or clean line mode when stdin
-is piped): slash commands /help, /status, /sessions, /resume <id>, /clear, /plan [on|off],
-/provider [list|<name>], /model [list|<name>], /privacy, /mcp, /exit (/quit), and prompts.
+is piped): slash commands /help, /status, /sessions, /resume <id>, /clear, /compact,
+/plan [on|off], /provider [list|<name>], /model [list|<name>], /privacy, /mcp, /exit (/quit),
+and prompts.
 ";
 
 #[derive(Clone, Debug, Default)]
@@ -492,6 +493,25 @@ impl Output {
                 }
             }
             AgentEvent::ToolOutput { .. } => {}
+            AgentEvent::Compaction {
+                tokens_before,
+                tokens_after,
+                summary,
+                fallback,
+            } => {
+                if self.json {
+                    let value = serde_json::json!({
+                        "type": "compaction",
+                        "tokens_before": tokens_before,
+                        "tokens_after": tokens_after,
+                        "summary": summary,
+                        "fallback": fallback,
+                    });
+                    if let Ok(line) = serde_json::to_string(&value) {
+                        self.write_line(&line);
+                    }
+                }
+            }
             AgentEvent::Usage { usage } => {
                 if self.json {
                     let value = serde_json::json!({"type": "usage", "usage": usage});
@@ -620,6 +640,7 @@ async fn run_print(flags: Flags, prompt: String) -> i32 {
         .model
         .clone()
         .unwrap_or_else(|| loaded.config.model.clone());
+    let model_metadata = loaded.metadata_for(&model, flags.context_window);
     let destination = compute_destination_fingerprint(
         &loaded.config.base_url,
         loaded.config.protocol.as_str(),
@@ -693,10 +714,15 @@ async fn run_print(flags: Flags, prompt: String) -> i32 {
             AgentConfig {
                 max_turns: flags.max_turns.unwrap_or(50),
                 recover_on_length: true,
+                context_window: Some(model_metadata.context_window),
             },
         )
         .with_plan_mode(flags.plan)
-        .with_approval(approve);
+        .with_approval(approve)
+        .with_context_budget(Some(xlr_core::ContextBudget {
+            context_window: model_metadata.context_window,
+            max_output_tokens: model_metadata.max_output_tokens,
+        }));
         if !resumed_messages.is_empty() {
             agent.set_messages(resumed_messages);
         }
@@ -704,17 +730,42 @@ async fn run_print(flags: Flags, prompt: String) -> i32 {
         let cancel = CancellationToken::new();
         spawn_signal_task(cancel.clone());
 
-        let outcome = agent
-            .run(&prompt, &provider, &tools, &cancel, &mut |event| {
-                output.handle_event(event)
-            })
-            .await;
+        let mut last_compaction: Option<(String, u64, u64)> = None;
+        let outcome = {
+            let mut emit = |event: AgentEvent| {
+                if let AgentEvent::Compaction {
+                    summary,
+                    tokens_before,
+                    tokens_after,
+                    ..
+                } = &event
+                {
+                    last_compaction = Some((summary.clone(), *tokens_before, *tokens_after));
+                }
+                output.handle_event(event);
+            };
+            agent
+                .run(&prompt, &provider, &tools, &cancel, &mut emit)
+                .await
+        };
         if !outcome.aborted {
-            let end = agent.messages().len();
-            let start = persisted_len.min(end);
-            let new_messages = agent.messages()[start..end].to_vec();
-            let committed = persistence.commit_turn(&new_messages, privacy.as_ref());
-            persisted_len += committed;
+            if let Some((summary, tokens_before, tokens_after)) = last_compaction {
+                if let Some(persisted) = persistence.record_compaction(
+                    agent.messages(),
+                    &summary,
+                    tokens_before,
+                    tokens_after,
+                    privacy.as_ref(),
+                ) {
+                    persisted_len = persisted;
+                }
+            } else {
+                let end = agent.messages().len();
+                let start = persisted_len.min(end);
+                let new_messages = agent.messages()[start..end].to_vec();
+                let committed = persistence.commit_turn(&new_messages, privacy.as_ref());
+                persisted_len += committed;
+            }
         }
         let _ = persisted_len;
         let ok = !output.had_error && !outcome.aborted;

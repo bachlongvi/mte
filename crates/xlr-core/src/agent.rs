@@ -11,6 +11,10 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use crate::clip::{MAX_RESULT, clip};
+use crate::compact::{
+    CompactionOutcome, ContextBudget, clip_oversized_tool_results, compact_conversation,
+    compact_conversation_deterministic, estimate_request_tokens, is_context_overflow_error,
+};
 use crate::types::{
     ChatRequest, FinishReason, Message, ModelReply, ProviderError, Role, StreamDelta, ToolCall,
     ToolSchema, Usage,
@@ -38,6 +42,13 @@ pub enum AgentEvent {
     ToolOutput {
         call_id: String,
         chunk: String,
+    },
+    /// Conversation history was compacted into a summary message (automatic or `/compact`).
+    Compaction {
+        tokens_before: u64,
+        tokens_after: u64,
+        summary: String,
+        fallback: bool,
     },
     Usage {
         usage: Usage,
@@ -78,6 +89,17 @@ pub trait ChatProvider {
         cancel: &'a CancellationToken,
         on_delta: &'a mut dyn FnMut(StreamDelta),
     ) -> Pin<Box<dyn Future<Output = Result<ModelReply, ProviderError>> + 'a>>;
+
+    /// Model-assisted compaction request. Defaults to [`ChatProvider::complete_turn`]; wrappers
+    /// such as the CLI privacy gate override it to enforce the `Compact` send purpose.
+    fn complete_compaction<'a>(
+        &'a self,
+        request: &'a ChatRequest,
+        cancel: &'a CancellationToken,
+        on_delta: &'a mut dyn FnMut(StreamDelta),
+    ) -> Pin<Box<dyn Future<Output = Result<ModelReply, ProviderError>> + 'a>> {
+        self.complete_turn(request, cancel, on_delta)
+    }
 }
 
 /// Approval callback for mutating tools. Returning `Err(reason)` denies the call without running
@@ -140,6 +162,9 @@ pub struct AgentConfig {
     /// On `finish_reason: "length"` with tool calls, settle every call as an error result and allow the
     /// model a recovery turn. `content_filter` always stops. Defaults to true.
     pub recover_on_length: bool,
+    /// Optional context window in tokens. `None` disables automatic compaction in the agent loop
+    /// (existing unit tests default to `None`); the CLI wires the resolved model metadata here.
+    pub context_window: Option<u64>,
 }
 
 impl Default for AgentConfig {
@@ -147,6 +172,7 @@ impl Default for AgentConfig {
         Self {
             max_turns: 50,
             recover_on_length: true,
+            context_window: None,
         }
     }
 }
@@ -164,17 +190,42 @@ pub struct Agent {
     messages: Vec<Message>,
     plan_mode: bool,
     approve: Option<ApproveFn>,
+    context_budget: Option<ContextBudget>,
 }
 
 impl Agent {
     pub fn new(system: Option<String>, config: AgentConfig) -> Self {
+        let context_budget = config.context_window.map(|window| ContextBudget {
+            context_window: window,
+            max_output_tokens: None,
+        });
         Self {
             system,
             config,
             messages: Vec::new(),
             plan_mode: false,
             approve: None,
+            context_budget,
         }
+    }
+
+    /// Configure or disable the context budget used for pre-turn compaction and overflow recovery.
+    pub fn with_context_budget(mut self, budget: Option<ContextBudget>) -> Self {
+        self.context_budget = budget;
+        self
+    }
+
+    pub fn set_context_budget(&mut self, budget: Option<ContextBudget>) {
+        self.context_budget = budget;
+    }
+
+    pub fn context_budget(&self) -> Option<&ContextBudget> {
+        self.context_budget.as_ref()
+    }
+
+    /// Deterministic estimate of the next request size including the system prompt and tool schemas.
+    pub fn estimated_request_tokens(&self, tools: &[ToolSchema]) -> u64 {
+        estimate_request_tokens(self.system.as_deref(), &self.messages, tools)
     }
 
     /// Enable or disable `/plan` read-only mode (blocks mutating tools before approval/execution).
@@ -258,6 +309,149 @@ impl Agent {
         sent
     }
 
+    fn summary_max_chars(budget: &ContextBudget) -> usize {
+        let summary_tokens = (budget.input_budget() / 10).clamp(64, 1_024);
+        summary_tokens.saturating_mul(4) as usize
+    }
+
+    /// Compact older conversation turns into a summary message on demand (`/compact`).
+    ///
+    /// Privacy denials and cancellation are returned immediately without modifying history.
+    pub async fn compact_now<P: ChatProvider>(
+        &mut self,
+        provider: &P,
+        cancel: &CancellationToken,
+        emit: &mut dyn FnMut(AgentEvent),
+    ) -> Result<Option<CompactionOutcome>, ProviderError> {
+        let budget = self.context_budget.clone().unwrap_or_default();
+        let max_chars = Self::summary_max_chars(&budget);
+        let outcome = compact_conversation(
+            provider,
+            cancel,
+            self.system.as_deref(),
+            &[],
+            &mut self.messages,
+            budget.keep_recent_tokens(),
+            max_chars,
+        )
+        .await?;
+        if let Some(outcome) = &outcome {
+            emit_event(
+                emit,
+                AgentEvent::Compaction {
+                    tokens_before: outcome.tokens_before,
+                    tokens_after: outcome.tokens_after,
+                    summary: outcome.summary.clone(),
+                    fallback: outcome.used_fallback,
+                },
+            );
+        }
+        Ok(outcome)
+    }
+
+    async fn reduce_context_before_turn<P: ChatProvider>(
+        &mut self,
+        provider: &P,
+        tools: &[ToolSchema],
+        cancel: &CancellationToken,
+        emit: &mut dyn FnMut(AgentEvent),
+    ) -> Result<(), ProviderError> {
+        let Some(budget) = self.context_budget.clone() else {
+            return Ok(());
+        };
+        let system = self.system.as_deref();
+        let tokens_before = estimate_request_tokens(system, &self.messages, tools);
+        if tokens_before <= budget.compact_trigger_tokens() {
+            return Ok(());
+        }
+        let max_chars = Self::summary_max_chars(&budget);
+        let previous_messages = self.messages.clone();
+        let outcome = compact_conversation(
+            provider,
+            cancel,
+            system,
+            tools,
+            &mut self.messages,
+            budget.keep_recent_tokens(),
+            max_chars,
+        )
+        .await?;
+        let (summary, used_fallback) = match outcome {
+            Some(outcome) => (Some(outcome.summary), outcome.used_fallback),
+            None => (None, true),
+        };
+        let mut clipped = false;
+        if estimate_request_tokens(system, &self.messages, tools) > budget.input_budget() {
+            clipped = clip_oversized_tool_results(
+                system,
+                tools,
+                &mut self.messages,
+                budget.input_budget(),
+            );
+        }
+        if summary.is_some() || clipped {
+            let tokens_after = estimate_request_tokens(system, &self.messages, tools);
+            if tokens_after >= tokens_before {
+                self.messages = previous_messages;
+                return Ok(());
+            }
+            let only_clipped = summary.is_none();
+            let summary = summary.unwrap_or_else(|| "Clipped oversized tool results.".to_string());
+            emit_event(
+                emit,
+                AgentEvent::Compaction {
+                    tokens_before,
+                    tokens_after,
+                    summary,
+                    fallback: used_fallback || only_clipped,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    fn recover_from_overflow(
+        &mut self,
+        budget: &ContextBudget,
+        tools: &[ToolSchema],
+        emit: &mut dyn FnMut(AgentEvent),
+    ) -> bool {
+        let system = self.system.as_deref();
+        let tokens_before = estimate_request_tokens(system, &self.messages, tools);
+        let previous_messages = self.messages.clone();
+        let keep_recent = budget.keep_recent_tokens() / 2;
+        let max_chars = Self::summary_max_chars(budget);
+        let outcome = compact_conversation_deterministic(
+            system,
+            tools,
+            &mut self.messages,
+            keep_recent,
+            max_chars,
+        );
+        let summary = outcome.map(|outcome| outcome.summary);
+        if estimate_request_tokens(system, &self.messages, tools) > budget.input_budget()
+            || summary.is_none()
+        {
+            clip_oversized_tool_results(system, tools, &mut self.messages, budget.input_budget());
+        }
+        let tokens_after = estimate_request_tokens(system, &self.messages, tools);
+        if tokens_after >= tokens_before {
+            self.messages = previous_messages;
+            return false;
+        }
+        let summary = summary.unwrap_or_else(|| "Clipped oversized tool results.".to_string());
+        emit_event(
+            emit,
+            AgentEvent::Compaction {
+                tokens_before,
+                tokens_after,
+                summary,
+                fallback: true,
+            },
+        );
+        true
+    }
+
     /// Run one user prompt to completion. Never panics because of an event callback or a tool error;
     /// provider and tool failures become events and error tool results.
     pub async fn run<P: ChatProvider, T: ToolExecutor>(
@@ -272,6 +466,7 @@ impl Agent {
         let mut had_error = false;
         let mut aborted = false;
         let mut turns = 0usize;
+        let mut overflow_retries = 0usize;
 
         'turns: loop {
             if turns >= self.config.max_turns {
@@ -292,10 +487,29 @@ impl Agent {
                 break;
             }
 
+            let schemas = tools.schemas();
+            if let Err(err) = self
+                .reduce_context_before_turn(provider, &schemas, cancel, emit)
+                .await
+            {
+                match err {
+                    ProviderError::Cancelled => aborted = true,
+                    ProviderError::Failed(message) => {
+                        if cancel.is_cancelled() {
+                            aborted = true;
+                        } else {
+                            emit_event(emit, AgentEvent::Error { message });
+                            had_error = true;
+                        }
+                    }
+                }
+                break;
+            }
+
             let request = ChatRequest {
                 model: String::new(), // filled by the provider from its live config
                 messages: self.request_messages(),
-                tools: tools.schemas(),
+                tools: schemas,
             };
 
             let mut on_delta = |delta: StreamDelta| match delta {
@@ -324,6 +538,22 @@ impl Agent {
                     if cancel.is_cancelled() {
                         aborted = true;
                     } else {
+                        let recovered =
+                            if overflow_retries < 1 && is_context_overflow_error(&message) {
+                                let budget = self.context_budget.clone();
+                                match budget {
+                                    Some(budget) => {
+                                        overflow_retries += 1;
+                                        self.recover_from_overflow(&budget, &request.tools, emit)
+                                    }
+                                    None => false,
+                                }
+                            } else {
+                                false
+                            };
+                        if recovered {
+                            continue 'turns;
+                        }
                         emit_event(emit, AgentEvent::Error { message });
                         had_error = true;
                     }
@@ -1012,6 +1242,7 @@ mod tests {
                 AgentConfig {
                     max_turns: 2,
                     recover_on_length: true,
+                    context_window: None,
                 },
             );
             let mut events = Vec::new();
@@ -1107,6 +1338,7 @@ mod tests {
                 AgentConfig {
                     max_turns: 50,
                     recover_on_length: false,
+                    context_window: None,
                 },
             );
             let mut events = Vec::new();
@@ -1315,6 +1547,18 @@ mod tests {
         assert_eq!(output["type"], "tool_output");
         assert_eq!(output["call_id"], "call_1");
         assert_eq!(output["chunk"], "live");
+        let compaction = serde_json::to_value(AgentEvent::Compaction {
+            tokens_before: 1200,
+            tokens_after: 300,
+            summary: "earlier turns".into(),
+            fallback: true,
+        })
+        .unwrap();
+        assert_eq!(compaction["type"], "compaction");
+        assert_eq!(compaction["tokens_before"], 1200);
+        assert_eq!(compaction["tokens_after"], 300);
+        assert_eq!(compaction["summary"], "earlier turns");
+        assert_eq!(compaction["fallback"], true);
     }
 
     fn seven_schemas() -> Vec<ToolSchema> {

@@ -26,8 +26,8 @@ use tokio_util::sync::CancellationToken;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 use xlr_core::{
-    Agent, AgentConfig, AgentEvent, ApproveFn, Protocol, RunOutcome, ToolCall, Usage,
-    build_system_prompt,
+    Agent, AgentConfig, AgentEvent, ApproveFn, ContextBudget, Protocol, RunOutcome, ToolCall,
+    ToolExecutor, Usage, build_system_prompt,
 };
 use xlr_providers::{ProviderConfig, UnifiedProvider};
 use xlr_runtime::{
@@ -164,6 +164,13 @@ fn api_key_option(api_key: &str) -> Option<String> {
     }
 }
 
+fn context_budget_from(metadata: &ResolvedModelMetadata) -> ContextBudget {
+    ContextBudget {
+        context_window: metadata.context_window,
+        max_output_tokens: metadata.max_output_tokens,
+    }
+}
+
 struct Session {
     cwd: PathBuf,
     xlr_dir: PathBuf,
@@ -218,9 +225,10 @@ impl Session {
         mcp: Arc<tokio::sync::Mutex<McpManager>>,
     ) -> Self {
         let protocol = provider_settings.protocol.as_str().to_string();
-        let agent = Agent::new(Some(system.clone()), agent_config.clone())
+        let mut agent = Agent::new(Some(system.clone()), agent_config.clone())
             .with_approval(approver.clone())
             .with_plan_mode(plan_mode);
+        agent.set_context_budget(Some(context_budget_from(&model_metadata)));
         Self {
             cwd,
             xlr_dir,
@@ -254,6 +262,13 @@ impl Session {
         self.profiles.iter().find(|profile| profile.name == name)
     }
 
+    fn apply_model_metadata(&mut self, metadata: ResolvedModelMetadata) {
+        self.model_metadata = metadata.clone();
+        self.agent_config.context_window = Some(metadata.context_window);
+        self.agent
+            .set_context_budget(Some(context_budget_from(&metadata)));
+    }
+
     fn clear(&mut self) {
         if let Ok(mut always) = self.always_approved.lock() {
             always.clear();
@@ -263,8 +278,10 @@ impl Session {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .reset_for_clean_session();
         self.persistence.detach_for_clear();
-        self.agent = Agent::new(Some(self.system.clone()), self.agent_config.clone())
+        let mut agent = Agent::new(Some(self.system.clone()), self.agent_config.clone())
             .with_approval(self.approver.clone());
+        agent.set_context_budget(Some(context_budget_from(&self.model_metadata)));
+        self.agent = agent;
         self.usage = UsageTotals::default();
         self.persisted_len = 0;
     }
@@ -275,19 +292,45 @@ impl Session {
         cancel: &CancellationToken,
         emit: &mut dyn FnMut(AgentEvent),
     ) -> RunOutcome {
-        let start = self.persisted_len.min(self.agent.messages().len());
-        let outcome = self
-            .agent
-            .run(prompt, &self.provider, &self.tools, cancel, emit)
-            .await;
+        let mut compaction: Option<(String, u64, u64)> = None;
+        let outcome = {
+            let forward = &mut *emit;
+            let mut wrapped = |event: AgentEvent| {
+                if let AgentEvent::Compaction {
+                    summary,
+                    tokens_before,
+                    tokens_after,
+                    ..
+                } = &event
+                {
+                    compaction = Some((summary.clone(), *tokens_before, *tokens_after));
+                }
+                forward(event);
+            };
+            self.agent
+                .run(prompt, &self.provider, &self.tools, cancel, &mut wrapped)
+                .await
+        };
         if !outcome.aborted {
-            let end = self.agent.messages().len();
-            let start = start.min(end);
-            let new_messages = self.agent.messages()[start..end].to_vec();
-            let committed = self
-                .persistence
-                .commit_turn(&new_messages, self.privacy.as_ref());
-            self.persisted_len += committed;
+            if let Some((summary, tokens_before, tokens_after)) = compaction {
+                if let Some(persisted_len) = self.persistence.record_compaction(
+                    self.agent.messages(),
+                    &summary,
+                    tokens_before,
+                    tokens_after,
+                    self.privacy.as_ref(),
+                ) {
+                    self.persisted_len = persisted_len;
+                }
+            } else {
+                let end = self.agent.messages().len();
+                let start = self.persisted_len.min(end);
+                let new_messages = self.agent.messages()[start..end].to_vec();
+                let committed = self
+                    .persistence
+                    .commit_turn(&new_messages, self.privacy.as_ref());
+                self.persisted_len += committed;
+            }
         }
         outcome
     }
@@ -393,6 +436,7 @@ impl Session {
             context_window: self.model_metadata.context_window,
             max_output_tokens: self.model_metadata.max_output_tokens,
             metadata_source: self.model_metadata.source.as_str().to_string(),
+            context_tokens: self.agent.estimated_request_tokens(&self.tools.schemas()),
             cwd: self.cwd.to_string_lossy().into_owned(),
             session: session_label,
             messages: self.agent.messages().len(),
@@ -451,6 +495,7 @@ async fn execute_command(
             session.clear();
             out(commands::format_cleared())
         }
+        SlashCommand::Compact => out(execute_compact_command(session, cancel).await),
         SlashCommand::Plan(setting) => {
             let enabled = match setting {
                 PlanSetting::Toggle => !session.agent.plan_mode(),
@@ -470,6 +515,37 @@ async fn execute_command(
         },
         SlashCommand::Unknown { input } => out(commands::format_unknown_command(&input)),
         SlashCommand::Usage { command } => out(commands::format_usage(command)),
+    }
+}
+
+async fn execute_compact_command(session: &mut Session, cancel: &CancellationToken) -> String {
+    let mut ignored = |_event: AgentEvent| {};
+    let result = {
+        let provider = &session.provider;
+        session
+            .agent
+            .compact_now(provider, cancel, &mut ignored)
+            .await
+    };
+    match result {
+        Ok(None) => commands::format_nothing_to_compact(),
+        Ok(Some(outcome)) => {
+            if let Some(persisted_len) = session.persistence.record_compaction(
+                session.agent.messages(),
+                &outcome.summary,
+                outcome.tokens_before,
+                outcome.tokens_after,
+                session.privacy.as_ref(),
+            ) {
+                session.persisted_len = persisted_len;
+            }
+            commands::format_compaction_result(
+                outcome.tokens_before,
+                outcome.tokens_after,
+                outcome.used_fallback,
+            )
+        }
+        Err(err) => format!("compact failed: {}\n", clean_label(&err.to_string())),
     }
 }
 
@@ -706,7 +782,7 @@ fn switch_provider(session: &mut Session, raw_name: &str) -> String {
     session.protocol = profile.protocol.as_str().to_string();
     session.provider_profile = Some(profile.name.clone());
     session.provider_settings = next_settings;
-    session.model_metadata = metadata.clone();
+    session.apply_model_metadata(metadata.clone());
     session.destination = next_dest;
     session.provider = next_provider;
     session.tools.api_key = api_key_option(&session.provider_settings.api_key);
@@ -795,7 +871,7 @@ fn switch_model(session: &mut Session, raw_name: &str) -> String {
     session.model = name.to_string();
     session.destination = next_dest;
     session.provider = next_provider;
-    session.model_metadata = metadata.clone();
+    session.apply_model_metadata(metadata.clone());
     session.persistence.set_model(name.to_string());
     let mut out = format!(
         "model:    {}\ncontext:  {} tokens ({})\n",
@@ -1002,6 +1078,7 @@ pub async fn run_interactive(options: InteractiveOptions) -> i32 {
         let agent_config = AgentConfig {
             max_turns: options.max_turns,
             recover_on_length: true,
+            context_window: Some(model_metadata.context_window),
         };
         let stdin_tty = io::stdin().is_terminal();
         let stdout_tty = io::stdout().is_terminal();
@@ -2070,6 +2147,21 @@ impl TurnUi {
                 }
             }
             AgentEvent::Usage { usage } => self.usage.add(&usage),
+            AgentEvent::Compaction {
+                tokens_before,
+                tokens_after,
+                fallback,
+                ..
+            } => {
+                self.flush_markdown_line();
+                let mut message =
+                    format!("compacted context: {tokens_before} → {tokens_after} tokens");
+                if fallback {
+                    message.push_str(" (local fallback)");
+                }
+                let row = format!("{}\n", theme::dim(&message, self.color));
+                self.write_text(&row);
+            }
             AgentEvent::Error { message } => {
                 self.flush_markdown_line();
                 let clean = sanitize_text(&message)

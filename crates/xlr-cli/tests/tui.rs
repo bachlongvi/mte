@@ -2986,7 +2986,7 @@ fn l2_interactive_provider_and_model_navigation_routes_switches() {
         "{stdout}"
     );
     assert!(
-        stdout.contains("context:  55000 tokens (profile-model, max output 4096)"),
+        stdout.contains("/ 55000 tokens (2%, profile-model, max output 4096)"),
         "{stdout}"
     );
     assert!(
@@ -3013,10 +3013,7 @@ fn l2_interactive_provider_and_model_navigation_routes_switches() {
         stdout.contains("provider: profile \"beta\" (chat-completions)"),
         "{stdout}"
     );
-    assert!(
-        stdout.contains("context:  128000 tokens (default)"),
-        "{stdout}"
-    );
+    assert!(stdout.contains("/ 128000 tokens (1%, default)"), "{stdout}");
     assert!(
         stdout.contains("profile:  beta (no declared models)"),
         "{stdout}"
@@ -3409,4 +3406,924 @@ fn l2_provider_switch_preserves_cli_context_window_override() {
     assert!(!stdout.contains("99000"), "{stdout}");
     assert!(!stdout.contains("77000"), "{stdout}");
     assert_eq!(server.request_count(), 0);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Compaction CLI tests (interactive /compact, persistence, privacy gate)
+
+const LONG_TOOL_FIXTURE_TUI: &str =
+    include_str!("../../xlr-core/tests/fixtures/long_tool_conversation.json");
+
+fn write_fixture_v2_session_tui(sandbox: &Sandbox, id: &str, fixture_json: &str) -> PathBuf {
+    let dir = v2_dir(sandbox);
+    fs::create_dir_all(&dir).unwrap();
+    let value: serde_json::Value = serde_json::from_str(fixture_json).unwrap();
+    let messages = value["messages"].as_array().unwrap();
+    let mut lines = vec![serde_json::json!({
+        "id": id,
+        "parentId": null,
+        "ts": "2026-01-01T10:00:00.000Z",
+        "type": "session",
+        "version": 1,
+        "cwd": sandbox.work.to_string_lossy(),
+        "model": "tui-test-model"
+    })];
+    let mut parent = id.to_string();
+    for (index, message) in messages.iter().enumerate() {
+        let entry_id = format!("{id}m{index}");
+        lines.push(serde_json::json!({
+            "id": entry_id,
+            "parentId": parent,
+            "ts": format!("2026-01-01T10:00:{:02}.000Z", (index + 1) % 60),
+            "type": "message",
+            "message": message
+        }));
+        parent = entry_id;
+    }
+    let path = dir.join(format!("20260101-100000_{id}.jsonl"));
+    let text: String = lines
+        .iter()
+        .map(|line| format!("{}\n", serde_json::to_string(line).unwrap()))
+        .collect();
+    fs::write(&path, text).unwrap();
+    path
+}
+
+fn tui_is_compaction_request(req: &support::RequestRecord) -> bool {
+    req.body["messages"].as_array().is_some_and(|messages| {
+        messages.iter().any(|message| {
+            message["content"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("Summarize the earlier conversation turns")
+        })
+    })
+}
+
+fn run_print_cli(sandbox: &Sandbox, args: &[&str]) -> Output {
+    let mut cmd = cli_command(sandbox);
+    cmd.args(args);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    cmd.output().unwrap()
+}
+
+#[test]
+fn l1_interactive_compact_on_short_history_and_help() {
+    let server = FakeServer::start(|_req, _| {
+        ResponseSpec::raw(500, "text/plain", "no HTTP expected for short /compact")
+    });
+    let sandbox = Sandbox::new(&server.base_url(), &[]);
+    let output = run_line_cli(
+        &sandbox,
+        &["--config", sandbox.config_str()],
+        "/compact\n/help\n/exit\n",
+    );
+    assert!(
+        output.status.success(),
+        "exit={:?} stderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stderr.is_empty());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("nothing to compact"), "{stdout}");
+    assert!(stdout.contains("/compact"), "{stdout}");
+    assert_eq!(server.request_count(), 0);
+}
+
+#[test]
+fn l2_interactive_compact_persists_and_resume_does_not_duplicate() {
+    let server = FakeServer::start(|req, index| {
+        if tui_is_compaction_request(&req) {
+            ResponseSpec::sse(vec![
+                text_delta("Interactive model summary."),
+                finish_chunk("stop"),
+                done_line(),
+            ])
+        } else {
+            let text = match index {
+                1 => "continued answer",
+                _ => "second continued answer",
+            };
+            ResponseSpec::sse(vec![text_delta(text), finish_chunk("stop"), done_line()])
+        }
+    });
+    let sandbox = Sandbox::new(&server.base_url(), &[]);
+    let session_id = "compacttui01";
+    let session_path = write_fixture_v2_session_tui(&sandbox, session_id, LONG_TOOL_FIXTURE_TUI);
+
+    let output = run_line_cli(
+        &sandbox,
+        &["--config", sandbox.config_str(), "--resume", session_id],
+        "/status\n/compact\n/status\n/exit\n",
+    );
+    assert!(
+        output.status.success(),
+        "exit={:?} stderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stderr.is_empty());
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let context_lines: Vec<&str> = stdout
+        .lines()
+        .filter(|line| line.starts_with("context:  ~"))
+        .collect();
+    assert_eq!(context_lines.len(), 2, "{stdout}");
+    assert!(context_lines[0].contains("/ 128000 tokens ("), "{stdout}");
+    let used = |line: &str| -> u64 {
+        line.trim_start_matches("context:  ~")
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap()
+    };
+    assert!(
+        used(context_lines[1]) < used(context_lines[0]),
+        "compaction must reduce estimated usage: {stdout}"
+    );
+    assert!(stdout.contains("compacted context:"), "{stdout}");
+    assert!(!stdout.contains("nothing to compact"), "{stdout}");
+    assert!(!stdout.contains("(local fallback)"), "{stdout}");
+
+    // The compaction entry is persisted with summary, token counts, chunks, and first kept id.
+    let session_text = fs::read_to_string(&session_path).unwrap();
+    let entries: Vec<serde_json::Value> = session_text
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let compaction = entries
+        .iter()
+        .find(|entry| entry["type"] == "compaction")
+        .expect("compaction entry");
+    assert_eq!(compaction["summary"], "Interactive model summary.");
+    assert_eq!(compaction["chunks"], 1);
+    let before = compaction["tokensBefore"].as_u64().unwrap();
+    let after = compaction["tokensAfter"].as_u64().unwrap();
+    assert!(before > after, "{compaction}");
+    assert_eq!(
+        compaction["firstKeptEntryId"].as_str().unwrap(),
+        format!("{session_id}m9")
+    );
+
+    // --continue resumes the compacted context without duplicating summary or kept messages.
+    let continued = run_print_cli(
+        &sandbox,
+        &[
+            "--config",
+            sandbox.config_str(),
+            "-p",
+            "--json",
+            "--continue",
+            "follow-up prompt",
+        ],
+    );
+    assert!(
+        continued.status.success(),
+        "exit={:?} stderr={}",
+        continued.status.code(),
+        String::from_utf8_lossy(&continued.stderr)
+    );
+    let events: Vec<serde_json::Value> = String::from_utf8_lossy(&continued.stdout)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let result = events
+        .iter()
+        .find(|event| event["type"] == "result")
+        .unwrap();
+    assert_eq!(result["ok"], true);
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    let messages = requests[1].body["messages"].as_array().unwrap();
+    let joined = serde_json::Value::Array(messages.clone()).to_string();
+    assert_eq!(
+        joined
+            .matches("[Context summary from earlier turns]")
+            .count(),
+        1,
+        "{joined}"
+    );
+    assert_eq!(
+        joined
+            .matches("All regression tests now pass after the patch.")
+            .count(),
+        1,
+        "{joined}"
+    );
+    assert_eq!(joined.matches("follow-up prompt").count(), 1, "{joined}");
+    assert!(
+        !joined.contains("Investigate the flaky parser tests"),
+        "dropped turns must not reappear verbatim: {joined}"
+    );
+
+    // --resume by id also reconstructs cleanly across another appended turn.
+    let resumed = run_print_cli(
+        &sandbox,
+        &[
+            "--config",
+            sandbox.config_str(),
+            "-p",
+            "--json",
+            "--resume",
+            session_id,
+            "second follow-up",
+        ],
+    );
+    assert!(
+        resumed.status.success(),
+        "exit={:?} stderr={}",
+        resumed.status.code(),
+        String::from_utf8_lossy(&resumed.stderr)
+    );
+    let requests = server.requests();
+    assert_eq!(requests.len(), 3, "{requests:?}");
+    let messages = requests[2].body["messages"].as_array().unwrap();
+    let joined = serde_json::Value::Array(messages.clone()).to_string();
+    assert_eq!(
+        joined
+            .matches("[Context summary from earlier turns]")
+            .count(),
+        1,
+        "{joined}"
+    );
+    assert_eq!(
+        joined
+            .matches("All regression tests now pass after the patch.")
+            .count(),
+        1,
+        "{joined}"
+    );
+    assert_eq!(joined.matches("follow-up prompt").count(), 1, "{joined}");
+    assert_eq!(joined.matches("second follow-up").count(), 1, "{joined}");
+    let store = xlr_runtime::load_session(&session_path).unwrap();
+    assert!(xlr_core::validate_pairing(&store.context().messages).is_ok());
+}
+
+#[test]
+fn l4_interactive_compact_privacy_gate_and_frozen_persistence() {
+    let server = FakeServer::start(|req, index| {
+        if tui_is_compaction_request(&req) {
+            ResponseSpec::sse(vec![
+                text_delta("granted compact summary"),
+                finish_chunk("stop"),
+                done_line(),
+            ])
+        } else if index == 0 {
+            ResponseSpec::sse(vec![
+                tool_call_chunk(
+                    "call_read",
+                    "read",
+                    r#"{"path":"restricted/secret.csv"}"#,
+                    0,
+                ),
+                finish_chunk("tool_calls"),
+                done_line(),
+            ])
+        } else {
+            ResponseSpec::sse(vec![
+                text_delta("turn done"),
+                finish_chunk("stop"),
+                done_line(),
+            ])
+        }
+    });
+    let sandbox = Sandbox::new(&server.base_url(), &[]);
+    write_project_privacy_policy(
+        &sandbox,
+        r#"{"version":1,"restrictedPaths":["restricted","restricted/**"]}"#,
+    );
+    fs::create_dir_all(sandbox.work.join("restricted")).unwrap();
+    fs::write(
+        sandbox.work.join("restricted/secret.csv"),
+        "TOPSECRET_COMPACT_DATA\n",
+    )
+    .unwrap();
+    let input = [
+        "/privacy grant processing",
+        "read the restricted file",
+        "/compact",
+        "/status",
+        "/privacy grant disclosure",
+        "/compact",
+        "/exit",
+    ]
+    .join("\n")
+        + "\n";
+    let output = run_line_cli(
+        &sandbox,
+        &["--config", sandbox.config_str(), "--yes"],
+        &input,
+    );
+    assert!(
+        output.status.success(),
+        "exit={:?} stderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stderr.is_empty());
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(
+        stdout.contains("compact failed: PRIVACY_DISCLOSURE_DENIED"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("PRIVACY_DISCLOSURE_DENIED"), "{stdout}");
+    assert!(stdout.contains("compacted context:"), "{stdout}");
+    assert!(
+        stdout.contains("tainted yes · persistence frozen yes"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("context:  ~"), "{stdout}");
+    // Frozen persistence writes zero session/compaction bytes; no file is created.
+    assert!(
+        jsonl_files(&v2_dir(&sandbox)).is_empty(),
+        "frozen persistence wrote files: {:?}",
+        jsonl_files(&v2_dir(&sandbox))
+    );
+    let requests = server.requests();
+    assert_eq!(
+        requests.len(),
+        2,
+        "denied /compact and tainted turn must issue zero HTTP: {requests:?}"
+    );
+    assert!(!tui_is_compaction_request(&requests[0]));
+    assert!(tui_is_compaction_request(&requests[1]));
+    let joined = serde_json::Value::Array(requests[1].body["messages"].as_array().unwrap().clone())
+        .to_string();
+    assert!(
+        !joined.contains("TOPSECRET_COMPACT_DATA"),
+        "compaction must not leak undropped restricted tool output before grant: {joined}"
+    );
+}
+
+fn read_session_entries(path: &Path) -> Vec<serde_json::Value> {
+    fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+fn entries_after_compaction(entries: &[serde_json::Value]) -> Vec<serde_json::Value> {
+    let compaction_index = entries
+        .iter()
+        .rposition(|entry| entry["type"] == "compaction")
+        .expect("compaction entry");
+    entries[compaction_index + 1..]
+        .iter()
+        .filter(|entry| entry["type"] == "message")
+        .cloned()
+        .collect()
+}
+
+#[test]
+fn l1_interactive_compaction_failure_then_retry_persists_prompt_and_answer() {
+    let server = FakeServer::start(|req, _index| {
+        if tui_is_compaction_request(&req) {
+            ResponseSpec::sse(vec![
+                text_delta("Retry path summary."),
+                finish_chunk("stop"),
+                done_line(),
+            ])
+        } else {
+            let last_user = req.body["messages"]
+                .as_array()
+                .and_then(|messages| messages.last())
+                .and_then(|message| message["content"].as_str())
+                .unwrap_or_default()
+                .to_string();
+            if last_user.contains("retry prompt after failure") {
+                ResponseSpec::sse(vec![
+                    text_delta("retry answer"),
+                    finish_chunk("stop"),
+                    done_line(),
+                ])
+            } else {
+                ResponseSpec::raw(
+                    500,
+                    "application/json",
+                    r#"{"error":{"message":"normal turn failed"}}"#,
+                )
+            }
+        }
+    });
+    let sandbox = Sandbox::new(&server.base_url(), &[]);
+    let session_id = "compactretry01";
+    let session_path = write_fixture_v2_session_tui(&sandbox, session_id, LONG_TOOL_FIXTURE_TUI);
+    let output = run_line_cli(
+        &sandbox,
+        &[
+            "--config",
+            sandbox.config_str(),
+            "--resume",
+            session_id,
+            "--context-window",
+            "9000",
+        ],
+        "failed prompt after compaction\nretry prompt after failure\n/exit\n",
+    );
+    assert!(
+        output.status.success(),
+        "exit={:?} stderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let entries = read_session_entries(&session_path);
+    assert!(entries.iter().any(|entry| entry["type"] == "compaction"));
+    let appended = entries_after_compaction(&entries);
+    assert_eq!(appended.len(), 2, "{appended:?}");
+    assert_eq!(appended[0]["message"]["role"], "user");
+    let user_content = appended[0]["message"]["content"].as_str().unwrap();
+    assert!(
+        user_content.contains("failed prompt after compaction"),
+        "{user_content}"
+    );
+    assert!(
+        user_content.contains("retry prompt after failure"),
+        "{user_content}"
+    );
+    assert_eq!(appended[1]["message"]["role"], "assistant");
+    assert_eq!(appended[1]["message"]["content"], "retry answer");
+
+    let store = xlr_runtime::load_session(&session_path).unwrap();
+    let context = store.context();
+    let joined: String = context
+        .messages
+        .iter()
+        .map(|message| message.content_text().to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(
+        joined
+            .matches("[Context summary from earlier turns]")
+            .count(),
+        1,
+        "{joined}"
+    );
+    assert_eq!(
+        joined.matches("failed prompt after compaction").count(),
+        1,
+        "{joined}"
+    );
+    assert_eq!(joined.matches("retry answer").count(), 1, "{joined}");
+}
+
+#[test]
+fn l1_interactive_merged_summary_failure_never_persists_prompt_and_dedupes_on_retry() {
+    let server = FakeServer::start(|req, _index| {
+        if tui_is_compaction_request(&req) {
+            ResponseSpec::sse(vec![
+                text_delta("Merged retry summary."),
+                finish_chunk("stop"),
+                done_line(),
+            ])
+        } else {
+            let last_user = req.body["messages"]
+                .as_array()
+                .and_then(|messages| messages.last())
+                .and_then(|message| message["content"].as_str())
+                .unwrap_or_default()
+                .to_string();
+            if last_user.contains("retry prompt") {
+                ResponseSpec::sse(vec![
+                    text_delta("merged retry answer"),
+                    finish_chunk("stop"),
+                    done_line(),
+                ])
+            } else if last_user.contains("pending prompt") {
+                ResponseSpec::raw(
+                    500,
+                    "application/json",
+                    r#"{"error":{"message":"pending turn failed"}}"#,
+                )
+            } else {
+                let filler = "background filler ".repeat(400);
+                ResponseSpec::sse(vec![text_delta(&filler), finish_chunk("stop"), done_line()])
+            }
+        }
+    });
+    let sandbox = Sandbox::new(&server.base_url(), &[]);
+    let output = run_line_cli(
+        &sandbox,
+        &["--config", sandbox.config_str(), "--context-window", "3000"],
+        "old question\npending prompt\nretry prompt\n/exit\n",
+    );
+    assert!(
+        output.status.success(),
+        "exit={:?} stderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let session_path = jsonl_files(&v2_dir(&sandbox))
+        .into_iter()
+        .next()
+        .expect("session file");
+    let entries = read_session_entries(&session_path);
+    assert!(entries.iter().any(|entry| entry["type"] == "compaction"));
+    let appended = entries_after_compaction(&entries);
+    assert_eq!(appended.len(), 2, "{appended:?}");
+    assert_eq!(appended[0]["message"]["role"], "user");
+    let user_content = appended[0]["message"]["content"].as_str().unwrap();
+    assert!(user_content.starts_with("[Context summary from earlier turns]"));
+    assert!(user_content.contains("pending prompt"), "{user_content}");
+    assert!(user_content.contains("retry prompt"), "{user_content}");
+    assert_eq!(appended[1]["message"]["role"], "assistant");
+    assert_eq!(appended[1]["message"]["content"], "merged retry answer");
+
+    let store = xlr_runtime::load_session(&session_path).unwrap();
+    let context = store.context();
+    let joined: String = context
+        .messages
+        .iter()
+        .map(|message| message.content_text().to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(
+        joined
+            .matches("[Context summary from earlier turns]")
+            .count(),
+        1,
+        "resumed context must not duplicate a merged summary header: {joined}"
+    );
+    assert!(joined.contains("pending prompt"), "{joined}");
+    assert!(joined.contains("retry prompt"), "{joined}");
+    assert!(joined.contains("merged retry answer"), "{joined}");
+}
+
+#[test]
+fn l2_interactive_provider_switch_updates_context_budget_for_auto_compaction() {
+    let server = FakeServer::start(|req, index| {
+        if tui_is_compaction_request(&req) {
+            ResponseSpec::sse(vec![
+                text_delta("Switch budget summary."),
+                finish_chunk("stop"),
+                done_line(),
+            ])
+        } else {
+            let detail = "historical detail ".repeat(150);
+            let answer = format!("turn answer {index}: {detail}");
+            ResponseSpec::sse(vec![text_delta(&answer), finish_chunk("stop"), done_line()])
+        }
+    });
+    let sandbox = Sandbox::new("http://127.0.0.1:9/v1", &[]);
+    let xlr_home = sandbox.home.join("xlr-switch-compaction");
+    let store = serde_json::json!({
+        "version": 1,
+        "active": "first",
+        "providers": [
+            {
+                "name": "first",
+                "baseUrl": server.base_url(),
+                "apiKey": "first-key",
+                "model": "first-model",
+                "reasoningFormat": "openai",
+                "contextWindow": 128000
+            },
+            {
+                "name": "second",
+                "baseUrl": server.base_url(),
+                "apiKey": "second-key",
+                "model": "second-model",
+                "reasoningFormat": "openai",
+                "contextWindow": 4000
+            }
+        ]
+    });
+    write_provider_store(&xlr_home, &store);
+    let input = [
+        "first prompt",
+        "second prompt",
+        "third prompt",
+        "fourth prompt",
+        "/provider second",
+        "fifth prompt",
+        "/exit",
+    ]
+    .join("\n")
+        + "\n";
+    let output = run_line_cli_xlr_home(&sandbox, &xlr_home, &[], &input);
+    assert!(
+        output.status.success(),
+        "exit={:?} stderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(
+        stdout.contains("provider: second (chat-completions) · model second-model"),
+        "{stdout}"
+    );
+    let requests = server.requests();
+    let compactions = requests
+        .iter()
+        .filter(|request| tui_is_compaction_request(request))
+        .count();
+    assert!(
+        compactions >= 1,
+        "provider switch must update the agent context budget and trigger auto-compaction: {requests:?}"
+    );
+    assert!(
+        requests
+            .last()
+            .is_some_and(|request| !tui_is_compaction_request(request)),
+        "final prompt must still reach the provider after compaction"
+    );
+}
+
+#[test]
+fn l2_interactive_auto_compaction_persists_and_continue_resumes_without_duplicates() {
+    let server = FakeServer::start(|req, _index| {
+        if tui_is_compaction_request(&req) {
+            ResponseSpec::sse(vec![
+                text_delta("Auto interactive summary."),
+                finish_chunk("stop"),
+                done_line(),
+            ])
+        } else {
+            let last_user = req.body["messages"]
+                .as_array()
+                .and_then(|messages| messages.last())
+                .and_then(|message| message["content"].as_str())
+                .unwrap_or_default()
+                .to_string();
+            let answer = if last_user.contains("second auto prompt") {
+                "second auto answer"
+            } else if last_user.contains("follow-up after auto") {
+                "follow-up auto answer"
+            } else {
+                "first auto answer"
+            };
+            ResponseSpec::sse(vec![text_delta(answer), finish_chunk("stop"), done_line()])
+        }
+    });
+    let sandbox = Sandbox::new(&server.base_url(), &[]);
+    let session_id = "autopersist01";
+    let session_path = write_fixture_v2_session_tui(&sandbox, session_id, LONG_TOOL_FIXTURE_TUI);
+    let output = run_line_cli(
+        &sandbox,
+        &[
+            "--config",
+            sandbox.config_str(),
+            "--resume",
+            session_id,
+            "--context-window",
+            "9000",
+        ],
+        "first auto prompt\nsecond auto prompt\n/exit\n",
+    );
+    assert!(
+        output.status.success(),
+        "exit={:?} stderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let entries = read_session_entries(&session_path);
+    assert!(
+        entries.iter().any(|entry| entry["type"] == "compaction"),
+        "auto-compaction must persist a compaction entry: {entries:?}"
+    );
+    let appended = entries_after_compaction(&entries);
+    let appended_text = serde_json::Value::Array(appended.clone()).to_string();
+    assert_eq!(
+        appended_text.matches("first auto prompt").count(),
+        1,
+        "{appended_text}"
+    );
+    assert_eq!(
+        appended_text.matches("first auto answer").count(),
+        1,
+        "{appended_text}"
+    );
+    assert_eq!(
+        appended_text.matches("second auto prompt").count(),
+        1,
+        "{appended_text}"
+    );
+    assert_eq!(
+        appended_text.matches("second auto answer").count(),
+        1,
+        "{appended_text}"
+    );
+
+    let continued = run_print_cli(
+        &sandbox,
+        &[
+            "--config",
+            sandbox.config_str(),
+            "-p",
+            "--json",
+            "--continue",
+            "follow-up after auto",
+        ],
+    );
+    assert!(
+        continued.status.success(),
+        "exit={:?} stderr={}",
+        continued.status.code(),
+        String::from_utf8_lossy(&continued.stderr)
+    );
+    let requests = server.requests();
+    let last = requests.last().expect("follow-up request");
+    assert!(!tui_is_compaction_request(last));
+    let messages = last.body["messages"].as_array().unwrap();
+    let joined = serde_json::Value::Array(messages.clone()).to_string();
+    assert_eq!(
+        joined
+            .matches("[Context summary from earlier turns]")
+            .count(),
+        1,
+        "{joined}"
+    );
+    assert_eq!(joined.matches("first auto prompt").count(), 1, "{joined}");
+    assert_eq!(joined.matches("first auto answer").count(), 1, "{joined}");
+    assert_eq!(joined.matches("second auto prompt").count(), 1, "{joined}");
+    assert_eq!(joined.matches("second auto answer").count(), 1, "{joined}");
+    assert_eq!(
+        joined.matches("follow-up after auto").count(),
+        1,
+        "{joined}"
+    );
+    assert!(
+        !joined.contains("Investigate the flaky parser tests"),
+        "dropped fixture turns must not reappear verbatim: {joined}"
+    );
+    let store = xlr_runtime::load_session(&session_path).unwrap();
+    assert!(xlr_core::validate_pairing(&store.context().messages).is_ok());
+}
+
+#[test]
+fn l2_interactive_compact_then_next_turn_persists_and_continues() {
+    let server = FakeServer::start(|req, _index| {
+        if tui_is_compaction_request(&req) {
+            ResponseSpec::sse(vec![
+                text_delta("Manual compact summary."),
+                finish_chunk("stop"),
+                done_line(),
+            ])
+        } else {
+            let last_user = req.body["messages"]
+                .as_array()
+                .and_then(|messages| messages.last())
+                .and_then(|message| message["content"].as_str())
+                .unwrap_or_default()
+                .to_string();
+            let answer = if last_user.contains("third prompt") {
+                "third answer"
+            } else if last_user.contains("second prompt") {
+                "second answer"
+            } else if last_user.contains("follow-up after compact") {
+                "follow-up compact answer"
+            } else {
+                "first answer"
+            };
+            ResponseSpec::sse(vec![text_delta(answer), finish_chunk("stop"), done_line()])
+        }
+    });
+    let sandbox = Sandbox::new(&server.base_url(), &[]);
+    let output = run_line_cli(
+        &sandbox,
+        &["--config", sandbox.config_str()],
+        "first prompt\nsecond prompt\n/compact\nthird prompt\n/exit\n",
+    );
+    assert!(
+        output.status.success(),
+        "exit={:?} stderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let session_path = jsonl_files(&v2_dir(&sandbox))
+        .into_iter()
+        .next()
+        .expect("session file");
+    let entries = read_session_entries(&session_path);
+    assert!(entries.iter().any(|entry| entry["type"] == "compaction"));
+    let appended = entries_after_compaction(&entries);
+    let appended_text = serde_json::Value::Array(appended.clone()).to_string();
+    assert_eq!(
+        appended_text.matches("third prompt").count(),
+        1,
+        "{appended_text}"
+    );
+    assert_eq!(
+        appended_text.matches("third answer").count(),
+        1,
+        "{appended_text}"
+    );
+
+    let continued = run_print_cli(
+        &sandbox,
+        &[
+            "--config",
+            sandbox.config_str(),
+            "-p",
+            "--json",
+            "--continue",
+            "follow-up after compact",
+        ],
+    );
+    assert!(
+        continued.status.success(),
+        "exit={:?} stderr={}",
+        continued.status.code(),
+        String::from_utf8_lossy(&continued.stderr)
+    );
+    let requests = server.requests();
+    let last = requests.last().expect("follow-up request");
+    let joined =
+        serde_json::Value::Array(last.body["messages"].as_array().unwrap().clone()).to_string();
+    assert_eq!(
+        joined
+            .matches("[Context summary from earlier turns]")
+            .count(),
+        1,
+        "{joined}"
+    );
+    assert_eq!(joined.matches("third prompt").count(), 1, "{joined}");
+    assert_eq!(joined.matches("third answer").count(), 1, "{joined}");
+    assert_eq!(
+        joined.matches("follow-up after compact").count(),
+        1,
+        "{joined}"
+    );
+}
+
+#[test]
+fn l2_interactive_compact_after_failed_turn_preserves_next_prompt_and_answer() {
+    let server = FakeServer::start(|req, _index| {
+        if tui_is_compaction_request(&req) {
+            ResponseSpec::sse(vec![
+                text_delta("Compact after failure summary."),
+                finish_chunk("stop"),
+                done_line(),
+            ])
+        } else {
+            let last_user = req.body["messages"]
+                .as_array()
+                .and_then(|messages| messages.last())
+                .and_then(|message| message["content"].as_str())
+                .unwrap_or_default()
+                .to_string();
+            if last_user.contains("failing prompt") && !last_user.contains("third prompt") {
+                ResponseSpec::raw(
+                    500,
+                    "application/json",
+                    r#"{"error":{"message":"failed turn"}}"#,
+                )
+            } else if last_user.contains("third prompt") {
+                ResponseSpec::sse(vec![
+                    text_delta("third answer"),
+                    finish_chunk("stop"),
+                    done_line(),
+                ])
+            } else {
+                ResponseSpec::sse(vec![
+                    text_delta("first answer"),
+                    finish_chunk("stop"),
+                    done_line(),
+                ])
+            }
+        }
+    });
+    let sandbox = Sandbox::new(&server.base_url(), &[]);
+    let output = run_line_cli(
+        &sandbox,
+        &["--config", sandbox.config_str()],
+        "first prompt\nfailing prompt\n/compact\nthird prompt\n/exit\n",
+    );
+    assert!(
+        output.status.success(),
+        "exit={:?} stderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let session_path = jsonl_files(&v2_dir(&sandbox))
+        .into_iter()
+        .next()
+        .expect("session file");
+    let entries = read_session_entries(&session_path);
+    assert!(entries.iter().any(|entry| entry["type"] == "compaction"));
+    let appended = entries_after_compaction(&entries);
+    let appended_text = serde_json::Value::Array(appended.clone()).to_string();
+    assert!(
+        appended_text.contains("third prompt"),
+        "/compact must refresh persisted_len so the next turn is persisted: {appended_text}"
+    );
+    assert_eq!(
+        appended_text.matches("third answer").count(),
+        1,
+        "{appended_text}"
+    );
+    let store = xlr_runtime::load_session(&session_path).unwrap();
+    let context = store.context();
+    let joined: String = context
+        .messages
+        .iter()
+        .map(|message| message.content_text().to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(joined.contains("third prompt"), "{joined}");
+    assert!(joined.contains("third answer"), "{joined}");
 }

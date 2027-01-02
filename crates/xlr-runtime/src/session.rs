@@ -834,6 +834,20 @@ impl SessionStore {
         build_session_context(&self.entries, leaf_id)
     }
 
+    /// Message entries that contribute to the current active context (after applying the latest
+    /// compaction snapshot), in context order. Used by the CLI to map kept messages to entry ids
+    /// when persisting a compaction.
+    pub fn context_message_entries(&self) -> Vec<(String, Message)> {
+        context_body_entries(&self.entries, None)
+            .into_iter()
+            .filter_map(|entry| {
+                entry
+                    .message()
+                    .map(|(message, _)| (entry.id.clone(), message.clone()))
+            })
+            .collect()
+    }
+
     pub fn summary(&self) -> SessionSummary {
         summary_of_store(
             self,
@@ -1162,6 +1176,63 @@ fn sanitize_messages(messages: &[Message]) -> Vec<Message> {
     out
 }
 
+fn context_body_entries<'a>(
+    entries: &'a [SessionEntry],
+    leaf_id: Option<&str>,
+) -> Vec<&'a SessionEntry> {
+    let by_id: BTreeMap<&str, &SessionEntry> = entries
+        .iter()
+        .map(|entry| (entry.id.as_str(), entry))
+        .collect();
+    let mut chain: Vec<&SessionEntry> = Vec::new();
+    let mut visited = HashSet::new();
+    let mut current = leaf_id
+        .map(str::to_string)
+        .or_else(|| leaf_of(entries).map(str::to_string));
+    while let Some(id) = current {
+        if id.is_empty() || !visited.insert(id.clone()) {
+            break;
+        }
+        let Some(entry) = by_id.get(id.as_str()) else {
+            break;
+        };
+        chain.push(*entry);
+        current = entry.parent_id.clone();
+    }
+    chain.reverse();
+
+    let mut snapshot_index: Option<usize> = None;
+    for (index, entry) in chain.iter().enumerate().rev() {
+        match &entry.kind {
+            SessionEntryKind::Compaction(_) => {
+                snapshot_index = Some(index);
+                break;
+            }
+            SessionEntryKind::Legacy(legacy) if legacy.kind == "transcript" => {
+                snapshot_index = Some(index);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let mut selected: Vec<&SessionEntry> = if let Some(index) = snapshot_index {
+        chain[index + 1..].to_vec()
+    } else {
+        chain.clone()
+    };
+    if let Some(index) = snapshot_index
+        && let SessionEntryKind::Compaction(compaction) = &chain[index].kind
+        && let Some(first_kept) = &compaction.first_kept_entry_id
+        && let Some(at) = chain.iter().position(|entry| entry.id == *first_kept)
+    {
+        selected = chain[at..].to_vec();
+    }
+    selected
+        .into_iter()
+        .filter(|entry| matches!(entry.kind, SessionEntryKind::Message { .. }))
+        .collect()
+}
+
 /// Reconstruct the active lineage context from `entries`, applying the latest compaction or
 /// legacy transcript snapshot and repairing tool-call pairing / adjacent user turns.
 pub fn build_session_context(entries: &[SessionEntry], leaf_id: Option<&str>) -> SessionContext {
@@ -1284,7 +1355,19 @@ pub fn build_session_context(entries: &[SessionEntry], leaf_id: Option<&str>) ->
         .collect();
     let mut messages: Vec<Message> = Vec::with_capacity(body.len() + 1);
     if let Some(summary) = &latest_summary {
-        messages.push(Message::user(format_compaction_message(summary)));
+        let header = format_compaction_message(summary);
+        // A pending/retried user message may already carry the merged summary text as its
+        // persisted message entry; avoid duplicating the header on resume.
+        let already_carried = body.first().is_some_and(|entry| {
+            entry.message().is_some_and(|(message, _)| {
+                message.role == Role::User
+                    && (message.content_text() == header
+                        || message.content_text().starts_with(&format!("{header}\n\n")))
+            })
+        });
+        if !already_carried {
+            messages.push(Message::user(header));
+        }
     }
     let mut last_usage = None;
     for entry in &body {

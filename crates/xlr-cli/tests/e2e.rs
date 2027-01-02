@@ -3372,7 +3372,7 @@ fn l1_profile_flag_routes_to_selected_profile_without_modifying_providers_json()
     );
     assert!(stdout.contains("model:    alpha-model"), "{stdout}");
     assert!(
-        stdout.contains("context:  55000 tokens (profile-model, max output 4096)"),
+        stdout.contains("/ 55000 tokens (2%, profile-model, max output 4096)"),
         "{stdout}"
     );
     assert!(
@@ -3416,17 +3416,14 @@ fn l1_context_window_precedence_in_config_and_profile_modes() {
         stdout.contains("provider: env (chat-completions)"),
         "{stdout}"
     );
-    assert!(
-        stdout.contains("context:  32000 tokens (cli-flag)"),
-        "{stdout}"
-    );
+    assert!(stdout.contains("/ 32000 tokens (4%, cli-flag)"), "{stdout}");
     let output = run_cli(
         &sandbox,
         &["--config", cfg_env.to_str().unwrap()],
         Some("/status\n/exit\n"),
     );
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    assert!(stdout.contains("context:  64000 tokens (env)"), "{stdout}");
+    assert!(stdout.contains("/ 64000 tokens (2%, env)"), "{stdout}");
 
     // No CONTEXT_WINDOW: builtin catalog for a known model, default 128000 otherwise.
     let cfg_catalog = sandbox.home.join("cfg-catalog.env");
@@ -3510,7 +3507,7 @@ fn l1_context_window_precedence_in_config_and_profile_modes() {
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     // CLI flag is preserved across /model switches despite profile metadata.
     assert!(
-        stdout.contains("context:  40000 tokens (cli-flag, max output 4096)"),
+        stdout.contains("/ 40000 tokens (3%, cli-flag, max output 4096)"),
         "{stdout}"
     );
     assert!(
@@ -3536,7 +3533,7 @@ fn l1_context_window_precedence_in_config_and_profile_modes() {
     assert!(output.status.success(), "exit={:?}", output.status.code());
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     assert!(
-        stdout.contains("context:  100000 tokens (profile, max output 4096)"),
+        stdout.contains("/ 100000 tokens (1%, profile, max output 4096)"),
         "{stdout}"
     );
 }
@@ -3740,4 +3737,541 @@ fn help_documents_profile_context_window_and_navigation_commands() {
     assert!(help.contains("--context-window <n>"), "{help}");
     assert!(help.contains("/provider"), "{help}");
     assert!(help.contains("/model"), "{help}");
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Long-conversation compaction, overflow recovery, and compaction fixtures
+
+const LONG_TOOL_FIXTURE: &str =
+    include_str!("../../xlr-core/tests/fixtures/long_tool_conversation.json");
+const OVERFLOW_RECOVERY_FIXTURE: &str =
+    include_str!("../../xlr-core/tests/fixtures/overflow_recovery_session.json");
+
+fn write_fixture_v2_session(sandbox: &Sandbox, id: &str, fixture_json: &str) -> PathBuf {
+    let dir = v2_session_dir(sandbox);
+    fs::create_dir_all(&dir).unwrap();
+    let value: Value = serde_json::from_str(fixture_json).unwrap();
+    let messages = value["messages"].as_array().unwrap();
+    let mut lines = vec![json!({
+        "id": id,
+        "parentId": null,
+        "ts": "2026-01-01T10:00:00.000Z",
+        "type": "session",
+        "version": 1,
+        "cwd": sandbox.work.to_string_lossy(),
+        "model": "test-model"
+    })];
+    let mut parent = id.to_string();
+    for (index, message) in messages.iter().enumerate() {
+        let entry_id = format!("{id}m{index}");
+        lines.push(json!({
+            "id": entry_id,
+            "parentId": parent,
+            "ts": format!("2026-01-01T10:00:{:02}.000Z", (index + 1) % 60),
+            "type": "message",
+            "message": message
+        }));
+        parent = entry_id;
+    }
+    let path = dir.join(format!("20260101-100000_{id}.jsonl"));
+    let text: String = lines
+        .iter()
+        .map(|line| format!("{}\n", serde_json::to_string(line).unwrap()))
+        .collect();
+    fs::write(&path, text).unwrap();
+    path
+}
+
+fn request_contains(req: &RequestRecord, needle: &str) -> bool {
+    req.body["messages"].as_array().is_some_and(|messages| {
+        messages.iter().any(|message| {
+            message["content"]
+                .as_str()
+                .unwrap_or_default()
+                .contains(needle)
+        })
+    })
+}
+
+fn is_compaction_request(req: &RequestRecord) -> bool {
+    request_contains(req, "Summarize the earlier conversation turns")
+}
+
+fn assert_chat_messages_paired(messages: &[Value]) {
+    let mut index = 0usize;
+    while index < messages.len() {
+        let message = &messages[index];
+        match message["role"].as_str().unwrap_or("") {
+            "system" | "user" => index += 1,
+            "tool" => panic!("orphaned tool message at index {index}: {message}"),
+            "assistant" => {
+                let calls = message["tool_calls"].as_array();
+                if let Some(calls) = calls
+                    && !calls.is_empty()
+                {
+                    for (offset, call) in calls.iter().enumerate() {
+                        let tool_index = index + 1 + offset;
+                        let result = messages.get(tool_index).unwrap_or_else(|| {
+                            panic!("missing tool result for {} at {tool_index}", call["id"])
+                        });
+                        assert_eq!(
+                            result["role"], "tool",
+                            "expected tool result at {tool_index}: {result}"
+                        );
+                        assert_eq!(
+                            result["tool_call_id"], call["id"],
+                            "tool result id mismatch at {tool_index}"
+                        );
+                    }
+                    index += 1 + calls.len();
+                } else {
+                    index += 1;
+                }
+            }
+            other => panic!("unexpected role {other:?} at index {index}"),
+        }
+    }
+}
+
+#[test]
+fn l1_print_fixture_pre_turn_compaction_emits_event_and_keeps_pairing() {
+    let server = FakeServer::start(|req, _index| {
+        if is_compaction_request(&req) {
+            ResponseSpec::sse(vec![
+                text_delta("Model summary: parser patch completed."),
+                finish_chunk("stop"),
+                done_line(),
+            ])
+        } else {
+            ResponseSpec::sse(vec![
+                text_delta("clean final answer"),
+                finish_chunk("stop"),
+                done_line(),
+            ])
+        }
+    });
+    let sandbox = Sandbox::new(&server.base_url(), &[]);
+    let session_id = "compactfixture01";
+    let session_path = write_fixture_v2_session(&sandbox, session_id, LONG_TOOL_FIXTURE);
+    let output = run_cli(
+        &sandbox,
+        &[
+            "--config",
+            sandbox.config_str(),
+            "--resume",
+            session_id,
+            "--context-window",
+            "9000",
+            "-p",
+            "--json",
+            "final question",
+        ],
+        None,
+    );
+    assert!(
+        output.status.success(),
+        "exit={:?} stderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let events = parse_ndjson(&String::from_utf8_lossy(&output.stdout));
+    let compactions: Vec<&Value> = events
+        .iter()
+        .filter(|event| event["type"] == "compaction")
+        .collect();
+    assert_eq!(compactions.len(), 1, "{events:?}");
+    let compaction = compactions[0];
+    assert_eq!(compaction["type"], "compaction");
+    let before = compaction["tokens_before"].as_u64().unwrap();
+    let after = compaction["tokens_after"].as_u64().unwrap();
+    assert!(before > after, "{compaction}");
+    assert_eq!(compaction["fallback"], false);
+    assert!(
+        compaction["summary"]
+            .as_str()
+            .unwrap()
+            .contains("Model summary")
+    );
+    let result = result_event(&events);
+    assert_eq!(result["ok"], true);
+    assert_eq!(result["exitCode"], 0);
+    assert_eq!(result["text"], "clean final answer");
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    assert!(is_compaction_request(&requests[0]));
+    assert!(
+        requests[0].body["tools"]
+            .as_array()
+            .is_none_or(|tools| tools.is_empty()),
+        "{}",
+        requests[0].body
+    );
+    assert!(!is_compaction_request(&requests[1]));
+    let messages = requests[1].body["messages"].as_array().unwrap();
+    assert_chat_messages_paired(messages);
+    let serialized = Value::Array(messages.clone()).to_string();
+    assert_eq!(
+        serialized
+            .matches("[Context summary from earlier turns]")
+            .count(),
+        1,
+        "{serialized}"
+    );
+    assert!(serialized.contains("final question"), "{serialized}");
+    assert!(
+        serialized.contains("Model summary: parser patch completed."),
+        "{serialized}"
+    );
+
+    let store = xlr_runtime::load_session(&session_path).unwrap();
+    assert!(
+        store
+            .entries()
+            .iter()
+            .any(|entry| matches!(entry.kind, xlr_runtime::SessionEntryKind::Compaction(_)))
+    );
+    let context = store.context();
+    assert!(
+        context
+            .messages
+            .first()
+            .unwrap()
+            .content_text()
+            .starts_with("[Context summary from earlier turns]")
+    );
+    let resumed_text = context
+        .messages
+        .iter()
+        .map(|message| message.content_text().to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(
+        resumed_text
+            .matches("[Context summary from earlier turns]")
+            .count(),
+        1,
+        "{resumed_text}"
+    );
+    assert_eq!(resumed_text.matches("final question").count(), 1);
+    assert_eq!(resumed_text.matches("clean final answer").count(), 1);
+    assert!(xlr_core::validate_pairing(&context.messages).is_ok());
+}
+
+#[test]
+fn l1_print_plain_compaction_keeps_stdout_clean() {
+    let server = FakeServer::start(|req, _index| {
+        if is_compaction_request(&req) {
+            ResponseSpec::sse(vec![
+                text_delta("Plain summary."),
+                finish_chunk("stop"),
+                done_line(),
+            ])
+        } else {
+            ResponseSpec::sse(vec![
+                text_delta("plain final answer"),
+                finish_chunk("stop"),
+                done_line(),
+            ])
+        }
+    });
+    let sandbox = Sandbox::new(&server.base_url(), &[]);
+    let session_id = "plainfixture01";
+    write_fixture_v2_session(&sandbox, session_id, LONG_TOOL_FIXTURE);
+    let output = run_cli(
+        &sandbox,
+        &[
+            "--config",
+            sandbox.config_str(),
+            "--resume",
+            session_id,
+            "--context-window",
+            "9000",
+            "-p",
+            "plain question",
+        ],
+        None,
+    );
+    assert!(
+        output.status.success(),
+        "exit={:?} stderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stderr.is_empty());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(stdout.trim(), "plain final answer");
+    assert!(!stdout.contains("compaction"), "{stdout}");
+    assert!(!stdout.contains("Context summary"), "{stdout}");
+}
+
+#[test]
+fn l3_print_reactive_overflow_recovery_compacts_and_retries_once() {
+    let server = FakeServer::start(|req, index| {
+        if is_compaction_request(&req) {
+            ResponseSpec::raw(
+                500,
+                "application/json",
+                r#"{"error":{"message":"compaction must not issue HTTP during overflow recovery"}}"#,
+            )
+        } else if index == 0 {
+            ResponseSpec::raw(
+                400,
+                "application/json",
+                r#"{"error":{"message":"maximum context length exceeded"}}"#,
+            )
+        } else {
+            ResponseSpec::sse(vec![
+                text_delta("overflow recovered answer"),
+                finish_chunk("stop"),
+                done_line(),
+            ])
+        }
+    });
+    let sandbox = Sandbox::new(&server.base_url(), &[]);
+    let session_id = "overflowfixture01";
+    write_fixture_v2_session(&sandbox, session_id, OVERFLOW_RECOVERY_FIXTURE);
+    let output = run_cli(
+        &sandbox,
+        &[
+            "--config",
+            sandbox.config_str(),
+            "--resume",
+            session_id,
+            "-p",
+            "--json",
+            "recover please",
+        ],
+        None,
+    );
+    assert!(
+        output.status.success(),
+        "exit={:?} stderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let events = parse_ndjson(&String::from_utf8_lossy(&output.stdout));
+    let compaction = events
+        .iter()
+        .find(|event| event["type"] == "compaction")
+        .expect("compaction event");
+    assert_eq!(compaction["fallback"], true);
+    assert!(
+        compaction["tokens_before"].as_u64().unwrap()
+            > compaction["tokens_after"].as_u64().unwrap()
+    );
+    assert_eq!(result_event(&events)["text"], "overflow recovered answer");
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    assert!(
+        requests
+            .iter()
+            .all(|request| !is_compaction_request(request))
+    );
+    let messages = requests[1].body["messages"].as_array().unwrap();
+    assert_chat_messages_paired(messages);
+    assert!(
+        Value::Array(messages.clone())
+            .to_string()
+            .contains("[Context summary from earlier turns]")
+    );
+}
+
+#[test]
+fn l3_print_non_compactable_single_prompt_fails_cleanly_after_at_most_one_retry() {
+    let server = FakeServer::start(|_req, _index| {
+        ResponseSpec::raw(
+            400,
+            "application/json",
+            r#"{"error":{"message":"maximum context length exceeded"}}"#,
+        )
+    });
+    let sandbox = Sandbox::new(&server.base_url(), &[]);
+    let output = run_cli(
+        &sandbox,
+        &[
+            "--config",
+            sandbox.config_str(),
+            "-p",
+            "--json",
+            "--no-session",
+            "one non-compactable single prompt",
+        ],
+        None,
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let events = parse_ndjson(&String::from_utf8_lossy(&output.stdout));
+    assert!(events.iter().any(|event| {
+        event["type"] == "error"
+            && event["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("maximum context length")
+    }));
+    assert!(!events.iter().any(|event| event["type"] == "compaction"));
+    assert_eq!(result_event(&events)["exitCode"], 1);
+    let request_count = server.request_count();
+    assert!(
+        request_count <= 2,
+        "must not loop forever (requests={request_count})"
+    );
+    assert_eq!(request_count, 1);
+}
+
+#[test]
+fn l3_print_model_summary_http_500_falls_back_to_deterministic_summary() {
+    let server = FakeServer::start(|req, _index| {
+        if is_compaction_request(&req) {
+            ResponseSpec::raw(
+                500,
+                "application/json",
+                r#"{"error":{"message":"summary backend down"}}"#,
+            )
+        } else {
+            ResponseSpec::sse(vec![
+                text_delta("answer after local fallback"),
+                finish_chunk("stop"),
+                done_line(),
+            ])
+        }
+    });
+    let sandbox = Sandbox::new(&server.base_url(), &[]);
+    let session_id = "fallbackfixture01";
+    write_fixture_v2_session(&sandbox, session_id, LONG_TOOL_FIXTURE);
+    let output = run_cli(
+        &sandbox,
+        &[
+            "--config",
+            sandbox.config_str(),
+            "--resume",
+            session_id,
+            "--context-window",
+            "9000",
+            "-p",
+            "--json",
+            "after fallback",
+        ],
+        None,
+    );
+    assert!(
+        output.status.success(),
+        "exit={:?} stderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let events = parse_ndjson(&String::from_utf8_lossy(&output.stdout));
+    let compaction = events
+        .iter()
+        .find(|event| event["type"] == "compaction")
+        .expect("compaction event");
+    assert_eq!(compaction["fallback"], true);
+    let summary = compaction["summary"].as_str().unwrap();
+    assert!(
+        summary.contains("User asked") || summary.contains("Tool calls"),
+        "{summary}"
+    );
+    assert_eq!(result_event(&events)["text"], "answer after local fallback");
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    assert!(is_compaction_request(&requests[0]));
+    assert!(!is_compaction_request(&requests[1]));
+    let messages = requests[1].body["messages"].as_array().unwrap();
+    assert_chat_messages_paired(messages);
+    let serialized = Value::Array(messages.clone()).to_string();
+    assert_eq!(
+        serialized
+            .matches("[Context summary from earlier turns]")
+            .count(),
+        1,
+        "{serialized}"
+    );
+    assert!(
+        serialized.contains("Investigate the flaky parser tests"),
+        "{serialized}"
+    );
+}
+
+#[test]
+fn l1_print_compaction_failure_never_persists_unanswered_tail_prompt() {
+    let server = FakeServer::start(|req, _index| {
+        if is_compaction_request(&req) {
+            ResponseSpec::sse(vec![
+                text_delta("Failure path summary."),
+                finish_chunk("stop"),
+                done_line(),
+            ])
+        } else {
+            ResponseSpec::raw(
+                500,
+                "application/json",
+                r#"{"error":{"message":"normal turn failed"}}"#,
+            )
+        }
+    });
+    let sandbox = Sandbox::new(&server.base_url(), &[]);
+    let session_id = "compactfail01";
+    let session_path = write_fixture_v2_session(&sandbox, session_id, LONG_TOOL_FIXTURE);
+    let output = run_cli(
+        &sandbox,
+        &[
+            "--config",
+            sandbox.config_str(),
+            "--resume",
+            session_id,
+            "--context-window",
+            "9000",
+            "-p",
+            "--json",
+            "unanswered prompt after compaction",
+        ],
+        None,
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let events = parse_ndjson(&String::from_utf8_lossy(&output.stdout));
+    assert!(events.iter().any(|event| event["type"] == "compaction"));
+    assert!(events.iter().any(|event| {
+        event["type"] == "error"
+            && event["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("normal turn failed")
+    }));
+
+    let session_text = fs::read_to_string(&session_path).unwrap();
+    let entries: Vec<Value> = session_text
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(
+        entries.iter().any(|entry| entry["type"] == "compaction"),
+        "{entries:?}"
+    );
+    let compaction_index = entries
+        .iter()
+        .position(|entry| entry["type"] == "compaction")
+        .unwrap();
+    for entry in entries[compaction_index + 1..]
+        .iter()
+        .filter(|entry| entry["type"] == "message")
+    {
+        let content = entry["message"]["content"].as_str().unwrap_or_default();
+        assert!(
+            !content.contains("unanswered prompt after compaction"),
+            "unanswered prompt must not be persisted: {entry}"
+        );
+        assert_ne!(
+            entry["message"]["role"], "user",
+            "session must not append an unanswered user message entry: {entry}"
+        );
+    }
+    let store = xlr_runtime::load_session(&session_path).unwrap();
+    let context = store.context();
+    let last = context.messages.last().expect("resumed messages");
+    assert_eq!(last.role, xlr_core::Role::Assistant);
+    assert!(!last.content_text().contains("unanswered prompt"));
 }
