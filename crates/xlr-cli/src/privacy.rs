@@ -51,6 +51,29 @@ impl<P: ChatProvider> ChatProvider for PrivacyProvider<P> {
             self.inner.complete_turn(request, cancel, on_delta).await
         })
     }
+
+    fn complete_compaction<'a>(
+        &'a self,
+        request: &'a ChatRequest,
+        cancel: &'a CancellationToken,
+        on_delta: &'a mut dyn FnMut(StreamDelta),
+    ) -> Pin<Box<dyn Future<Output = Result<ModelReply, ProviderError>> + 'a>> {
+        Box::pin(async move {
+            let check = {
+                let mut state = self
+                    .privacy
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                state.check_before_send(self.destination.as_ref(), SendPurpose::Compact)
+            };
+            if let Err(denial) = check {
+                return Err(ProviderError::failed(denial.to_string()));
+            }
+            self.inner
+                .complete_compaction(request, cancel, on_delta)
+                .await
+        })
+    }
 }
 
 #[cfg(test)]
@@ -185,6 +208,59 @@ mod tests {
         let provider =
             PrivacyProvider::new(CountingProvider::new(), inner_privacy.clone(), Some(dest_a));
         let reply = call(&provider).await.unwrap();
+        assert_eq!(reply.message.content.as_deref(), Some("ok"));
+        assert_eq!(provider.inner.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn compaction_checks_disclosure_before_inner_compaction_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let privacy = Arc::new(Mutex::new(PrivacySessionState::new(
+            dir.path(),
+            PrivacyPolicy {
+                privacy_mode: true,
+                ..PrivacyPolicy::default()
+            },
+            &[],
+        )));
+        let dest_a = dest("model-a");
+        {
+            let mut state = privacy
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.grant_processing();
+            state.freeze_persistence_before_restricted();
+        }
+        let provider = PrivacyProvider::new(
+            CountingProvider::new(),
+            privacy.clone(),
+            Some(dest_a.clone()),
+        );
+        let request = ChatRequest {
+            model: String::new(),
+            messages: vec![Message::user("summarize")],
+            tools: Vec::new(),
+        };
+        let cancel = CancellationToken::new();
+        let mut on_delta = |_delta: StreamDelta| {};
+        let err = provider
+            .complete_compaction(&request, &cancel, &mut on_delta)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("PRIVACY_DISCLOSURE_DENIED"),
+            "{err}"
+        );
+        assert_eq!(provider.inner.calls.load(Ordering::SeqCst), 0);
+
+        privacy
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .grant_disclosure(&dest_a);
+        let reply = provider
+            .complete_compaction(&request, &cancel, &mut on_delta)
+            .await
+            .unwrap();
         assert_eq!(reply.message.content.as_deref(), Some("ok"));
         assert_eq!(provider.inner.calls.load(Ordering::SeqCst), 1);
     }

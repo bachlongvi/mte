@@ -58,6 +58,7 @@ pub enum SlashCommand {
     Sessions,
     Resume(String),
     Clear,
+    Compact,
     Plan(PlanSetting),
     Provider(ProviderCommand),
     Model(ModelCommand),
@@ -112,6 +113,10 @@ pub fn parse_command(line: &str) -> Option<SlashCommand> {
             _ => SlashCommand::Usage { command: "/resume" },
         },
         "/clear" if parts.len() == 1 => SlashCommand::Clear,
+        "/compact" if parts.len() == 1 => SlashCommand::Compact,
+        "/compact" => SlashCommand::Usage {
+            command: "/compact",
+        },
         "/exit" | "/quit" if parts.len() == 1 => SlashCommand::Exit,
         "/plan" => match parts.len() {
             1 => SlashCommand::Plan(PlanSetting::Toggle),
@@ -237,6 +242,7 @@ pub fn format_help() -> String {
         "  /sessions        List saved sessions for this directory",
         "  /resume <id>     Resume a saved session by id or unique prefix",
         "  /clear           Start a fresh session",
+        "  /compact         Compact earlier conversation into a summary",
         "  /plan [on|off]   Toggle read-only plan mode",
         "  /provider [list|<name>]  List provider profiles or switch profile for this session (read-only)",
         "  /model [list|<name>]     Show model metadata or switch model for this session",
@@ -261,6 +267,7 @@ pub fn format_usage(command: &str) -> String {
         "/provider" | "/providers" => "usage: /provider [list|use <name>|<name>]\n".to_string(),
         "/model" => "usage: /model [list|use <name>|<name>]\n".to_string(),
         "/resume" => "usage: /resume <id>\n".to_string(),
+        "/compact" => "usage: /compact\n".to_string(),
         "/privacy" => "usage: /privacy [status|on|off|grant <processing|persistence|disclosure>|revoke [processing|persistence|disclosure|all]]\n".to_string(),
         "/mcp" => "usage: /mcp [status|trust|untrust|activate <server>|stop <server|all>]\n".to_string(),
         other => format!("usage: {}\n", clean_line(other)),
@@ -326,6 +333,15 @@ pub fn format_plan_mode(enabled: bool) -> String {
 
 pub fn format_cleared() -> String {
     "session cleared\n".to_string()
+}
+
+pub fn format_nothing_to_compact() -> String {
+    "nothing to compact\n".to_string()
+}
+
+pub fn format_compaction_result(tokens_before: u64, tokens_after: u64, fallback: bool) -> String {
+    let suffix = if fallback { " (local fallback)" } else { "" };
+    format!("compacted context: {tokens_before} → {tokens_after} tokens{suffix}\n")
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -588,6 +604,8 @@ pub struct StatusInfo {
     pub context_window: u64,
     pub max_output_tokens: Option<u64>,
     pub metadata_source: String,
+    /// Deterministic estimate of the current request context size in tokens.
+    pub context_tokens: u64,
     pub cwd: String,
     pub session: String,
     pub messages: usize,
@@ -621,14 +639,19 @@ pub fn format_status(info: &StatusInfo) -> String {
         None => format!("provider: env ({protocol})"),
     };
     let metadata_source = clean_line(&info.metadata_source);
+    let pct = info
+        .context_tokens
+        .saturating_mul(100)
+        .checked_div(info.context_window)
+        .unwrap_or(0);
     let context_line = match info.max_output_tokens {
         Some(max) => format!(
-            "context:  {} tokens ({metadata_source}, max output {max})",
-            info.context_window
+            "context:  ~{} / {} tokens ({pct}%, {metadata_source}, max output {max})",
+            info.context_tokens, info.context_window
         ),
         None => format!(
-            "context:  {} tokens ({metadata_source})",
-            info.context_window
+            "context:  ~{} / {} tokens ({pct}%, {metadata_source})",
+            info.context_tokens, info.context_window
         ),
     };
     let count = if info.usage_calls == 1 { "" } else { "s" };
@@ -671,6 +694,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn interactive_tty_status_uses_estimated_context() {
+        let info = StatusInfo {
+            model: "m".to_string(),
+            protocol: "chat-completions".to_string(),
+            provider_profile: None,
+            context_window: 4000,
+            max_output_tokens: None,
+            metadata_source: "cli-flag".to_string(),
+            context_tokens: 1388,
+            cwd: "/tmp/work".to_string(),
+            session: "(none)".to_string(),
+            messages: 2,
+            plan_mode: false,
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            cached_tokens: 0,
+            usage_calls: 0,
+            privacy: None,
+            mcp: None,
+        };
+        let status = format_status(&info);
+        assert!(
+            status.contains("context:  ~1388 / 4000 tokens (34%, cli-flag)"),
+            "{status}"
+        );
+    }
+
+    #[test]
     fn routes_plain_prompts_empty_and_slash_commands() {
         assert_eq!(route_input("   "), InputRoute::Empty);
         assert_eq!(
@@ -689,6 +740,17 @@ mod tests {
             route_input("/clear"),
             InputRoute::Command(SlashCommand::Clear)
         );
+        assert_eq!(
+            route_input("/compact"),
+            InputRoute::Command(SlashCommand::Compact)
+        );
+        assert_eq!(
+            route_input("/compact now"),
+            InputRoute::Command(SlashCommand::Usage {
+                command: "/compact"
+            })
+        );
+        assert_eq!(format_usage("/compact"), "usage: /compact\n");
         assert_eq!(
             route_input("/sessions"),
             InputRoute::Command(SlashCommand::Sessions)
@@ -776,6 +838,7 @@ mod tests {
             "/sessions",
             "/resume <id>",
             "/clear",
+            "/compact",
             "/plan [on|off]",
             "/provider [list|<name>]",
             "/model [list|<name>]",
@@ -873,6 +936,7 @@ mod tests {
             context_window: 128_000,
             max_output_tokens: None,
             metadata_source: "default".to_string(),
+            context_tokens: 24,
             cwd: "/tmp/work\nnext".to_string(),
             session: "abc123 (v2)".to_string(),
             messages: 4,
@@ -935,6 +999,19 @@ mod tests {
             "{privacy_status}"
         );
         assert!(!privacy_status.contains('\x1b'));
+        assert!(
+            status.contains("context:  ~24 / 128000 tokens (0%, default)"),
+            "{status}"
+        );
+        assert_eq!(
+            format_compaction_result(1200, 300, true),
+            "compacted context: 1200 → 300 tokens (local fallback)\n"
+        );
+        assert_eq!(
+            format_compaction_result(1200, 300, false),
+            "compacted context: 1200 → 300 tokens\n"
+        );
+        assert_eq!(format_nothing_to_compact(), "nothing to compact\n");
         assert_eq!(format_plan_mode(true), "plan mode: on (read-only)\n");
         assert_eq!(format_plan_mode(false), "plan mode: off\n");
         assert_eq!(format_cleared(), "session cleared\n");
@@ -1106,6 +1183,7 @@ mod tests {
             context_window: 128_000,
             max_output_tokens: None,
             metadata_source: "default".to_string(),
+            context_tokens: 0,
             cwd: "/tmp/work".to_string(),
             session: "(none)".to_string(),
             messages: 0,
@@ -1314,6 +1392,7 @@ mod tests {
             context_window: 200_000,
             max_output_tokens: Some(4096),
             metadata_source: "builtin-catalog".to_string(),
+            context_tokens: 1000,
             cwd: "/tmp/work".to_string(),
             session: "(none)".to_string(),
             messages: 0,
@@ -1331,7 +1410,8 @@ mod tests {
             "{status}"
         );
         assert!(
-            status.contains("context:  200000 tokens (builtin-catalog, max output 4096)"),
+            status
+                .contains("context:  ~1000 / 200000 tokens (0%, builtin-catalog, max output 4096)"),
             "{status}"
         );
         assert!(!status.contains('\x1b'));

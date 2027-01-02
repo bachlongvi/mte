@@ -3,11 +3,12 @@
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use xlr_core::Message;
+use xlr_core::{Message, Role};
 use xlr_runtime::{
-    PersistKind, PrivacySessionState, SessionContext, SessionCreateOptions, SessionPrivacyMetadata,
-    SessionStore, create_session_with_options, drop_unanswered_user_turn, import_legacy_session,
-    list_sessions, load_session, resolve_session_summary, session_v2_dir,
+    CompactionData, PersistKind, PrivacySessionState, SUMMARY_HEADER, SessionContext,
+    SessionCreateOptions, SessionPrivacyMetadata, SessionStore, create_session_with_options,
+    drop_unanswered_user_turn, import_legacy_session, list_sessions, load_session,
+    resolve_session_summary, session_v2_dir,
 };
 
 /// A loaded session ready to hydrate `Agent` and, when persistence is enabled, keep appending.
@@ -217,5 +218,140 @@ impl SessionPersistence {
             Ok(entries) => entries.len(),
             Err(_) => 0,
         }
+    }
+
+    /// Persist a compaction snapshot and any not-yet-persisted messages after it. Writes a single
+    /// `compaction` entry whose `firstKeptEntryId` points at the first kept message already in the
+    /// store (if any); messages not represented by existing entries are appended after it.
+    /// Returns `true` when the store was updated.
+    pub fn record_compaction(
+        &mut self,
+        messages: &[Message],
+        summary: &str,
+        tokens_before: u64,
+        tokens_after: u64,
+        privacy: &Mutex<PrivacySessionState>,
+    ) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        let meta = {
+            let mut state = privacy
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !state.can_persist(PersistKind::Session) || !state.can_persist(PersistKind::Summary)
+            {
+                state.freeze_persistence();
+                drop(state);
+                if let Some(store) = &mut self.store {
+                    store.freeze_persistence();
+                }
+                return false;
+            }
+            if state.is_tainted() {
+                state.safe_persistence_metadata()
+            } else {
+                None
+            }
+        };
+        if self
+            .store
+            .as_ref()
+            .is_some_and(SessionStore::is_persistence_frozen)
+        {
+            return false;
+        }
+        let mut metadata_in_header = false;
+        if self.store.is_none() {
+            if let Some((v1_path, id)) = self.pending_legacy.take() {
+                let v2_dir = session_v2_dir(&self.cwd, &self.xlr_dir);
+                match import_legacy_session(&v1_path, &v2_dir) {
+                    Ok(store) => self.store = Some(store),
+                    Err(_) => {
+                        self.pending_legacy = Some((v1_path, id));
+                        return false;
+                    }
+                }
+            } else {
+                let options = SessionCreateOptions {
+                    git: None,
+                    privacy: meta.clone(),
+                    now: None,
+                };
+                match create_session_with_options(&self.cwd, &self.model, &self.xlr_dir, options) {
+                    Ok(store) => {
+                        self.store = Some(store);
+                        metadata_in_header = true;
+                    }
+                    Err(_) => return false,
+                }
+            }
+        }
+        let body_entries = match &self.store {
+            Some(store) => store.context_message_entries(),
+            None => return false,
+        };
+        let summary_prefix = format!("{SUMMARY_HEADER}\n\n{}", summary.trim());
+        let Some(first) = messages.first() else {
+            return false;
+        };
+        let mut tail: Vec<Message> = Vec::new();
+        let content = first.content_text();
+        if content == summary_prefix {
+            tail.extend_from_slice(&messages[1..]);
+        } else if let Some(rest) = content.strip_prefix(&format!("{summary_prefix}\n\n")) {
+            let mut kept_first = first.clone();
+            kept_first.content = Some(rest.to_string());
+            tail.push(kept_first);
+            tail.extend_from_slice(&messages[1..]);
+        } else {
+            tail.extend_from_slice(&messages[1..]);
+        }
+        let body_messages: Vec<&Message> = body_entries.iter().map(|(_, m)| m).collect();
+        let max_match = body_messages.len().min(tail.len());
+        let mut matched = 0usize;
+        for len in (1..=max_match).rev() {
+            let body_start = body_messages.len() - len;
+            let is_suffix = tail[..len]
+                .iter()
+                .zip(&body_messages[body_start..])
+                .all(|(left, right)| left == *right);
+            if is_suffix {
+                matched = len;
+                break;
+            }
+        }
+        let first_kept_entry_id = if matched > 0 {
+            Some(body_entries[body_entries.len() - matched].0.clone())
+        } else {
+            None
+        };
+        let Some(store) = &mut self.store else {
+            return false;
+        };
+        if !metadata_in_header && let Some(meta) = meta {
+            let _ = store.append_privacy(meta);
+        }
+        if store
+            .append_compaction(CompactionData {
+                summary: summary.trim().to_string(),
+                first_kept_entry_id,
+                tokens_before,
+                tokens_after,
+                chunks: Some(1),
+            })
+            .is_err()
+        {
+            return false;
+        }
+        for message in &tail[matched..] {
+            if message.role == Role::System {
+                continue;
+            }
+            if store.append_message(message.clone(), None).is_err() {
+                return false;
+            }
+        }
+        true
     }
 }
