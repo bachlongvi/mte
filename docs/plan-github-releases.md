@@ -4,7 +4,7 @@
 
 ## Goal
 
-Add Apple Silicon macOS to the required PR CI matrix and add a manual, dry-run GitHub Releases packaging workflow that builds and verifies four native targets, produces per-archive SHA-256 checksums and a unified `SHA256SUMS.txt`, runs a clean-install smoke test from each packaged archive, and optionally generates build provenance attestations inside a tightly scoped trusted job.
+Add Apple Silicon macOS coverage to PR CI (hard-gated `aarch64-apple-darwin` cross-check inside `ci-gate` plus an advisory native `macos-15` job) and add a manual, dry-run GitHub Releases packaging workflow that strictly builds and verifies all four native targets, produces per-archive SHA-256 checksums and a unified `SHA256SUMS.txt`, runs a clean-install smoke test from each packaged archive, and optionally generates build provenance attestations inside a tightly scoped trusted job.
 
 ## Scope
 
@@ -23,16 +23,16 @@ Add Apple Silicon macOS to the required PR CI matrix and add a manual, dry-run G
 
 ## Four-target build matrix
 
-Both `ci.yml` (tests/builds/smoke) and `release.yml` (packaging/smoke) use the same four native targets and runner labels. No cross-compilation is used: each runner builds and runs its own native executable.
+`release.yml` strictly requires native builds and clean-install smoke checks across all four targets (no cross-compilation for shipped binaries). In `ci.yml`, the required `test` gate covers Linux x86_64, Windows x86_64, and macOS 15 Intel x86_64 plus a required `cargo check --locked --workspace --all-targets --target aarch64-apple-darwin` cross-check, while a separate `test-macos-arm64` job runs native Apple Silicon tests on `macos-15` in advisory mode (`continue-on-error: true`, outside `ci-gate`) so intermittent GitHub Actions macOS arm64 runner queue-capacity drops do not block unrelated PRs.
 
-| Target triple | Runner label | Archive format | OS / architecture |
-| --- | --- | --- | --- |
-| `x86_64-unknown-linux-gnu` | `ubuntu-latest` | `.tar.gz` | Linux x86_64 |
-| `x86_64-pc-windows-msvc` | `windows-latest` | `.zip` | Windows x86_64 (MSVC) |
-| `x86_64-apple-darwin` | `macos-15-intel` | `.tar.gz` | macOS 15 Intel x86_64 |
-| `aarch64-apple-darwin` | `macos-15` | `.tar.gz` | macOS 15 Apple Silicon arm64 |
+| Target triple | Runner label | Archive format | PR CI (`ci.yml`) | Release (`release.yml`) |
+| --- | --- | --- | --- | --- |
+| `x86_64-unknown-linux-gnu` | `ubuntu-latest` | `.tar.gz` | Required (`ci-gate`) | Required native |
+| `x86_64-pc-windows-msvc` | `windows-latest` | `.zip` | Required (`ci-gate`) | Required native |
+| `x86_64-apple-darwin` | `macos-15-intel` | `.tar.gz` | Required (`ci-gate`) | Required native |
+| `aarch64-apple-darwin` | `macos-15` | `.tar.gz` | Required cross-check on `macos-15-intel` + advisory native `test-macos-arm64` | Required native |
 
-`ci.yml` names the four jobs by target/architecture and its `ci-gate` summary lists all four OS/arch targets. Top-level `permissions: {}` and per-job `permissions: { contents: read }` remain unchanged.
+Top-level `permissions: {}` and per-job `permissions: { contents: read }` remain unchanged.
 
 ## Apple Silicon macOS runner choice and verification
 
@@ -88,7 +88,7 @@ Every `package` job runs `.github/scripts/release_smoke.py` against the packaged
    - `<extracted>/xlr --help` → exit 0 and usage/config help text.
    - `<extracted>/xlr --no-session -p --json "ping"` without `--config` → non-zero exit with a `config file not found` error, proving the decoy workspace `.env` is not loaded.
 6. Start a loopback-only fake Chat Completions SSE server on `127.0.0.1:0` and write a temporary config file named `provider config.env` (path with spaces) pointing at it with `MODEL=smoke-model`, `API_PROTOCOL=chat-completions`, `MAX_RETRIES=0`, and bounded timeouts.
-7. Run `<extracted>/xlr --config <temp config> -p --json --no-session "ping"` against the fake server and assert:
+7. Run `<extracted>/xlr --config <temp config> -p --json "ping"` against the fake server (using the fresh temporary `XLR_HOME`) and assert:
    - exit code 0;
    - every non-empty stdout line parses as a JSON object;
    - no `error` NDJSON event;
@@ -113,5 +113,5 @@ Every `package` job runs `.github/scripts/release_smoke.py` against the packaged
 1. Validate YAML syntax of `.github/workflows/ci.yml` and `.github/workflows/release.yml` with a YAML parser (for example Ruby `YAML.load_file` or Python `yaml.safe_load`), and check `git diff --check` plus a full-history secret/literal scan for accidental provider secret prefixes.
 2. Locally on Linux: run the full Cargo suite (`cargo metadata --locked --format-version 1`, `cargo fmt --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings`, `cargo test --locked --workspace`, `cargo build --locked --workspace --release`).
 3. Locally package `target/release/xlr` with the exact Unix archive layout and filename convention (`xlr-v0.3.0-dry-run-x86_64-unknown-linux-gnu.tar.gz`), run `.github/scripts/release_smoke.py` against that archive with `RUNNER_TEMP` set outside the checkout, generate its `.sha256`, and verify with `sha256sum -c`.
-4. Open the PR against `main` with `Closes #145`; the push triggers the four-target `ci.yml` matrix (Linux x86_64, macOS 15 Intel, macOS 15 Apple Silicon arm64, Windows x86_64) including the existing Gitleaks and Rust quality gates.
+4. Open the PR against `main` with `Closes #145`; the push triggers the required `ci.yml` gates (Rust Quality + 1.96.0, Gitleaks, Linux x86_64, macOS 15 Intel x86_64 + `aarch64-apple-darwin` cross-check, Windows x86_64) plus the advisory native `macos-15` Apple Silicon job.
 5. Do not merge, tag, or dispatch the release workflow in this PR. After the coordinator reviews the exact PR head and merges the wave PRs, dispatch the `release.yml` dry run on `main` and inspect all four package smoke logs, `SHA256SUMS.txt`, bundle contents, and optional attestations before the owner approval gate.

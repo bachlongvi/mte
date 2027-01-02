@@ -2,7 +2,7 @@
 
 **Status:** Audit only — `v0.3.0` is not released. `Cargo.toml` and `Cargo.lock` remain at `0.2.0`; no tag has been created or pushed and no GitHub Release has been published. The draft `## [0.3.0]` notes below are kept in this document and are **not** applied to `CHANGELOG.md` yet. Apply them only after the owner gates at the bottom of this file pass.
 
-Baseline for this audit: `d631d16` (current `main`). Audit range: `git log 8f87201..d631d16` — the eight merged PRs after the `0.2.0` cutover commit `8f87201`. Wave 1 PR `#143`, Wave 2 PR `#144`, and Wave 3 PR `#145` are not merged at this baseline and must be audited/added when they land.
+Baseline for this audit: `82e0901` (current `main`). Audit range: `git log 8f87201..82e0901` — the ten merged PRs after the `0.2.0` cutover commit `8f87201` (including Wave 1 PR `#148` / `#143` and Wave 2 PR `#147` / `#144`). Wave 3 PR `#146` / `#145` is in flight and its entry should be confirmed when cutting `0.3.0`.
 
 ## Diff audit vs current `CHANGELOG.md`
 
@@ -25,6 +25,8 @@ The five feature and fix PRs after `0.2.0` are almost entirely undocumented ther
 | `#140` | `3480e06` | `feat(cli): add model/profile navigation and offline model metadata` | `--profile`, `--context-window`, `/provider`, `/model`, `/status` context usage, offline metadata catalog, profile schema additions | **Missing entirely** |
 | `#141` | `478165e` | `feat(core,cli): bound long conversations with compaction and overflow recovery` | Automatic/manual compaction, overflow retry, `compaction` events, v2 compaction persistence | **Missing entirely** |
 | `#142` | `d631d16` | `fix: implement the five P0 fixes (session integrity, output limits, preflight, approval previews)` | JSONL tail repair and save-failure warnings, output token limit enforcement, preflight all batched reads, full approval previews and target revalidation | **Missing entirely** |
+| `#148` | `4092322` | `fix(windows): core test parity and consistent link/reparse-point defense` (`#143`) | Consistent Windows NTFS junction / unverified reparse-point fail-closed defense across `guard`, `privacy`, `mcp`, `skills`, `memory`, `glob`/`search`; Windows shell/Job Object/junction parity tests | **Missing entirely** |
+| `#147` | `82e0901` | `Performance: offline benchmark harness and P1 baseline report (#144)` | Offline zero-dependency benchmark harness (`bench_baseline`), committed Linux baseline snapshot, non-blocking scheduled workflow | **Missing entirely** |
 
 ### `#135` — Rust 1.96, Clippy, and configuration guidance (`4326dfb`)
 
@@ -119,7 +121,7 @@ These notes are a draft for the future release PR only. `Cargo.toml`/`Cargo.lock
 - **Explicit lazy stdio MCP activation**: `mcp` and discovered `mcp__<server>__<tool>` tools with zero subprocesses started before activation; SHA-256 project trust; approval, `/plan`, and privacy gates; cancellation; guaranteed `shutdown_all()` cleanup on every exit path; bounded `# Available MCP Servers` prompt index; and `/mcp [status|trust|untrust|activate <server>|stop <server|all>]` commands.
 - **Provider profiles, model navigation, and offline model metadata**: `--profile <name>`, `--context-window <n>`, `/provider [list|<name>]`, `/model [list|<name>]`, `/status` context usage, deterministic offline model catalog, validated `providers.json` `contextWindow`/`maxOutputTokens`/`models` fields, and explicit metadata override precedence.
 - **Compaction and context-overflow recovery**: deterministic token budgeting; pre-turn compaction at 80% of the input budget; safe tool/result-boundary grouping; interactive `/compact`; model-assisted summary with deterministic extractive fallback; oversized older tool-result clipping; one automatic retry after provider context-overflow errors; additive `compaction` NDJSON events; v2 compaction persistence/resume; privacy-gated `SendPurpose::Compact`; and offline regression fixtures.
-- **Apple Silicon CI and dry-run release packaging**: macOS 15 Apple Silicon (`macos-15`) added to the four-target PR CI matrix; manual `workflow_dispatch` dry-run packaging workflow for Linux x86_64, Windows x86_64, macOS Intel, and macOS ARM64 with `SHA256SUMS.txt`, clean-install smoke checks on every target, and optional build provenance attestations.
+- **Apple Silicon CI and dry-run release packaging**: required `aarch64-apple-darwin` cross-compile check plus advisory native macOS 15 Apple Silicon (`macos-15`) test job in PR CI; manual `workflow_dispatch` dry-run packaging workflow strictly building and smoke-testing all four native targets (Linux x86_64, Windows x86_64, macOS Intel, macOS ARM64) with `SHA256SUMS.txt` and optional build provenance attestations.
 
 ### Changed
 
@@ -146,9 +148,9 @@ These notes are a draft for the future release PR only. `Cargo.toml`/`Cargo.lock
 | Linux x86_64 (`x86_64-unknown-linux-gnu`) | `ubuntu-latest`, native | `.tar.gz` | `ci.yml` test job (workspace tests, release build, smoke); local end-to-end packaging + clean-install smoke in this worktree; release dry-run `package` job (tar.gz + Python smoke + checksum) | Release dry-run must be dispatched on `main` and its logs/artifacts checked by coordinator/owner |
 | Windows x86_64 (`x86_64-pc-windows-msvc`) | `windows-latest`, native | `.zip` | `ci.yml` test job (workspace tests, release build, `xlr.exe` smoke); release dry-run `package` job (PowerShell `Compress-Archive`, Python smoke, `Get-FileHash`) | Native Windows packaging/smoke not runnable in this Linux environment; must pass the dispatched release dry run; binaries are unsigned (SmartScreen warning) |
 | macOS Intel (`x86_64-apple-darwin`) | `macos-15-intel`, native | `.tar.gz` | `ci.yml` test job (workspace tests, release build, smoke); release dry-run `package` job (tar.gz + Python smoke + checksum) | Native macOS packaging/smoke not runnable in this Linux environment; must pass the dispatched release dry run; binaries are unsigned/not notarized (Gatekeeper warning) |
-| macOS Apple Silicon (`aarch64-apple-darwin`) | `macos-15`, native | `.tar.gz` | New `ci.yml` test matrix entry (workspace tests, release build, smoke); release dry-run `package` job (tar.gz + Python smoke + checksum) | First green run of the new `macos-15` CI job and the dispatched release dry run are required; binaries are unsigned/not notarized (Gatekeeper warning) |
+| macOS Apple Silicon (`aarch64-apple-darwin`) | `macos-15` (native) + `macos-15-intel` (`aarch64-apple-darwin` cross-check) | `.tar.gz` | Required `cargo check --target aarch64-apple-darwin` in `ci.yml` (`ci-gate`); advisory native `test-macos-arm64` job in `ci.yml`; required native `package` job (tar.gz + Python smoke + checksum) in `release.yml` | Standard `macos-15` runner pool experienced GitHub capacity cancellations during PR CI; native `macos-15` execution remains a hard gate on `release.yml` dry run before release approval; binaries are unsigned/not notarized (Gatekeeper warning) |
 
-There is no cross-compilation in either workflow, so each archive is built by the native runner for its target and then extracted and executed by the same target's smoke check. Local verification in this worktree is Linux-only; Windows and both macOS targets rely on the PR CI run and the post-merge release dry run.
+All shipped archives in `release.yml` are built and smoke-tested natively on each target runner without cross-compilation (cross-compilation is used only for the fast `cargo check` gate in `ci.yml`). Local verification in this worktree is Linux-only; Windows and both macOS targets rely on CI and the post-merge release dry run.
 
 ## Unsigned-binary user disclosure text
 
@@ -160,9 +162,9 @@ Use this wording in the release notes, release workflow summary, and any downloa
 
 No version bump, changelog cut, git tag, or GitHub Release happens in this PR. The release sequence is gated on all of the following:
 
-- [ ] **Merge Wave 1 PR `#143`** to `main` with required checks green.
-- [ ] **Merge Wave 2 PR `#144`** to `main` with required checks green.
-- [ ] **Merge Wave 3 PR `#145`** (this PR: Apple Silicon CI, dry-run release workflow, readiness audit) to `main` with required checks green, including the new `macos-15` Apple Silicon CI job.
+- [x] **Merge Wave 1 PR `#148` (`#143`)** to `main` (`4092322`) with required checks green.
+- [x] **Merge Wave 2 PR `#147` (`#144`)** to `main` (`82e0901`) with required checks green.
+- [ ] **Merge Wave 3 PR `#146` (`#145`)** (this PR: Apple Silicon CI cross-check + advisory native job, dry-run release workflow, readiness audit) to `main` with required `ci-gate` green.
 - [ ] **Run the `release.yml` dry-run workflow on `main`** (`workflow_dispatch`, `version_label: v0.3.0-dry-run`, `attest: true` on the public repository): all four `package` jobs and the `assemble` job are green; each target's clean-install smoke check passed; `SHA256SUMS.txt` contains four verified entries; `xlr-dry-run-bundle` contains all four archives plus checksums; the summary states **Dry-run only (no tag, no release published) — binaries are unsigned**; and build provenance attestations verify when enabled.
 - [ ] **Refresh this audit** against `git log 8f87201..main` including `#143`, `#144`, and `#145`; add their user-facing entries to the draft notes and confirm every missing entry above is resolved.
 - [ ] **Owner approves the `Cargo.toml` + `Cargo.lock` version bump** from `0.2.0` to `0.3.0` in a dedicated release commit/PR. Do not bump before this approval.

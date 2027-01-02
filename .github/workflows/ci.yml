@@ -76,10 +76,7 @@ jobs:
             label: Linux x86_64
           - os: macos-15-intel
             target: x86_64-apple-darwin
-            label: macOS 15 Intel x86_64
-          - os: macos-15
-            target: aarch64-apple-darwin
-            label: macOS 15 Apple Silicon arm64
+            label: macOS 15 Intel x86_64 + arm64 cross-check
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             label: Windows x86_64
@@ -98,6 +95,12 @@ jobs:
       - name: Cargo test (workspace)
         shell: bash
         run: cargo test --locked --workspace
+      - name: Cross-check Apple Silicon target (aarch64-apple-darwin)
+        if: matrix.target == 'x86_64-apple-darwin'
+        shell: bash
+        run: |
+          rustup target add aarch64-apple-darwin
+          cargo check --locked --workspace --all-targets --target aarch64-apple-darwin
       - name: Build release binary
         shell: bash
         run: cargo build --locked --workspace --release
@@ -119,6 +122,37 @@ jobs:
           echo "ci: $binary --version"
           "$binary" --version
           "$binary" --help > /dev/null
+
+  test-macos-arm64:
+    name: Rust Test (macOS 15 Apple Silicon arm64, advisory)
+    needs: [quality]
+    runs-on: macos-15
+    timeout-minutes: 20
+    continue-on-error: true
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Prepare Rust toolchain
+        shell: bash
+        run: |
+          rustc --version
+          cargo --version
+          rustup component add rustfmt clippy
+      - name: Cargo test (workspace)
+        shell: bash
+        run: cargo test --locked --workspace
+      - name: Build release binary
+        shell: bash
+        run: cargo build --locked --workspace --release
+      - name: Release binary smoke check
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -x target/release/xlr
+          echo "ci: target/release/xlr --version"
+          target/release/xlr --version
+          target/release/xlr --help > /dev/null
 
   ci-gate:
     name: ci-gate
@@ -143,7 +177,9 @@ jobs:
             echo "|---|---|"
             echo "| \`quality\` (Cargo.lock, rustfmt, clippy, Rust 1.96.0) | \`${RES_QUALITY}\` |"
             echo "| \`security\` (gitleaks) | \`${RES_SECURITY}\` |"
-            echo "| \`test\` (Linux x86_64 / macOS 15 Intel x86_64 / macOS 15 Apple Silicon arm64 / Windows x86_64 cargo test + release smoke) | \`${RES_TEST}\` |"
+            echo "| \`test\` (Linux x86_64 / macOS 15 Intel x86_64 + arm64 cross-check / Windows x86_64 cargo test + release smoke) | \`${RES_TEST}\` |"
+            echo ""
+            echo "_Advisory:_ \`test-macos-arm64\` (\`macos-15\`) runs in parallel without blocking \`ci-gate\` due to GitHub Actions macOS arm64 runner queue capacity drops; \`.github/workflows/release.yml\` still requires all four native targets."
           } >> "$GITHUB_STEP_SUMMARY"
 
           failed=0
