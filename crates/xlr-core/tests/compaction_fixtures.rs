@@ -515,3 +515,109 @@ fn compact_now_reports_nothing_for_short_history_and_compacts_long_history() {
         )));
     });
 }
+
+struct HugeSchemaTools;
+
+impl ToolExecutor for HugeSchemaTools {
+    fn schemas(&self) -> Vec<ToolSchema> {
+        vec![ToolSchema {
+            name: "read".to_string(),
+            description: "x".repeat(4_000),
+            parameters: serde_json::json!({"type": "object"}),
+        }]
+    }
+
+    fn has_tool(&self, name: &str) -> bool {
+        name == "read"
+    }
+
+    fn execute<'a>(
+        &'a self,
+        _call: &'a ToolCall,
+        _args: &Value,
+        _cancel: &'a CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = ToolOutcome> + 'a>> {
+        Box::pin(async move { ToolOutcome::ok("unused") })
+    }
+}
+
+#[test]
+fn automatic_compaction_keeps_history_when_tokens_do_not_shrink_but_manual_still_compacts() {
+    block_on(async {
+        let cancel = CancellationToken::new();
+        let provider = ScriptedProvider::new(
+            vec![
+                Ok(assistant_reply("first answer")),
+                Ok(assistant_reply("second answer")),
+            ],
+            vec![
+                Ok(assistant_reply(&"long summary ".repeat(80))),
+                Ok(assistant_reply(&"summary ".repeat(80))),
+            ],
+        );
+        let tools = HugeSchemaTools;
+        let mut agent = Agent::new(
+            Some("system".to_string()),
+            AgentConfig {
+                max_turns: 10,
+                recover_on_length: true,
+                context_window: Some(1_000),
+            },
+        )
+        .with_context_budget(Some(ContextBudget::new(1_000, None)));
+        agent.set_messages(vec![
+            Message::user("old question"),
+            Message::assistant(Some("old answer".to_string()), Vec::new()),
+        ]);
+        let mut events = Vec::new();
+        let outcome = agent
+            .run("new prompt", &provider, &tools, &cancel, &mut |event| {
+                events.push(event)
+            })
+            .await;
+        assert!(!outcome.had_error, "{events:?}");
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::Compaction { .. })),
+            "non-reducing auto compaction must not emit or replace history: {events:?}"
+        );
+        let texts: Vec<String> = agent
+            .messages()
+            .iter()
+            .map(|message| message.content_text().to_string())
+            .collect();
+        assert!(texts.iter().any(|text| text == "old question"), "{texts:?}");
+        assert!(texts.iter().any(|text| text == "new prompt"), "{texts:?}");
+
+        // A second turn must also not churn the history.
+        events.clear();
+        let outcome = agent
+            .run("third prompt", &provider, &tools, &cancel, &mut |event| {
+                events.push(event)
+            })
+            .await;
+        assert!(!outcome.had_error, "{events:?}");
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::Compaction { .. })),
+            "{events:?}"
+        );
+
+        // Manual /compact still compacts whenever there are compactable turns.
+        events.clear();
+        let manual = agent
+            .compact_now(&provider, &cancel, &mut |event| events.push(event))
+            .await
+            .unwrap()
+            .expect("manual compaction must not be gated on token reduction");
+        assert!(manual.dropped_count > 0);
+        assert!(manual.kept_count > 0);
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, AgentEvent::Compaction { .. }))
+        );
+    });
+}

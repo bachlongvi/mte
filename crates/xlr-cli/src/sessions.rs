@@ -223,7 +223,12 @@ impl SessionPersistence {
     /// Persist a compaction snapshot and any not-yet-persisted messages after it. Writes a single
     /// `compaction` entry whose `firstKeptEntryId` points at the first kept message already in the
     /// store (if any); messages not represented by existing entries are appended after it.
-    /// Returns `true` when the store was updated.
+    ///
+    /// Trailing unanswered user prompts are stripped before matching or appending tail entries so
+    /// a compaction that happens before a failed/errored provider turn never persists the pending
+    /// prompt as a message entry. Returns `Some(persisted_len)` with the number of leading
+    /// `messages` entries represented by the store (compaction entry included), or `None` when the
+    /// store was not updated.
     pub fn record_compaction(
         &mut self,
         messages: &[Message],
@@ -231,9 +236,9 @@ impl SessionPersistence {
         tokens_before: u64,
         tokens_after: u64,
         privacy: &Mutex<PrivacySessionState>,
-    ) -> bool {
+    ) -> Option<usize> {
         if !self.enabled {
-            return false;
+            return None;
         }
         let meta = {
             let mut state = privacy
@@ -246,7 +251,7 @@ impl SessionPersistence {
                 if let Some(store) = &mut self.store {
                     store.freeze_persistence();
                 }
-                return false;
+                return None;
             }
             if state.is_tainted() {
                 state.safe_persistence_metadata()
@@ -259,7 +264,7 @@ impl SessionPersistence {
             .as_ref()
             .is_some_and(SessionStore::is_persistence_frozen)
         {
-            return false;
+            return None;
         }
         let mut metadata_in_header = false;
         if self.store.is_none() {
@@ -269,7 +274,7 @@ impl SessionPersistence {
                     Ok(store) => self.store = Some(store),
                     Err(_) => {
                         self.pending_legacy = Some((v1_path, id));
-                        return false;
+                        return None;
                     }
                 }
             } else {
@@ -283,20 +288,17 @@ impl SessionPersistence {
                         self.store = Some(store);
                         metadata_in_header = true;
                     }
-                    Err(_) => return false,
+                    Err(_) => return None,
                 }
             }
         }
-        let body_entries = match &self.store {
-            Some(store) => store.context_message_entries(),
-            None => return false,
-        };
+        let body_entries = self.store.as_ref()?.context_message_entries();
         let summary_prefix = format!("{SUMMARY_HEADER}\n\n{}", summary.trim());
-        let Some(first) = messages.first() else {
-            return false;
-        };
+        let first = messages.first()?;
         let mut tail: Vec<Message> = Vec::new();
         let content = first.content_text();
+        let first_is_summary =
+            content == summary_prefix || content.starts_with(&format!("{summary_prefix}\n\n"));
         if content == summary_prefix {
             tail.extend_from_slice(&messages[1..]);
         } else if let Some(rest) = content.strip_prefix(&format!("{summary_prefix}\n\n")) {
@@ -307,6 +309,9 @@ impl SessionPersistence {
         } else {
             tail.extend_from_slice(&messages[1..]);
         }
+        let before_drop = tail.len();
+        drop_unanswered_user_turn(&mut tail);
+        let dropped = before_drop - tail.len();
         let body_messages: Vec<&Message> = body_entries.iter().map(|(_, m)| m).collect();
         let max_match = body_messages.len().min(tail.len());
         let mut matched = 0usize;
@@ -327,7 +332,7 @@ impl SessionPersistence {
             None
         };
         let Some(store) = &mut self.store else {
-            return false;
+            return None;
         };
         if !metadata_in_header && let Some(meta) = meta {
             let _ = store.append_privacy(meta);
@@ -342,16 +347,21 @@ impl SessionPersistence {
             })
             .is_err()
         {
-            return false;
+            return None;
         }
         for message in &tail[matched..] {
             if message.role == Role::System {
                 continue;
             }
             if store.append_message(message.clone(), None).is_err() {
-                return false;
+                return None;
             }
         }
-        true
+        let persisted = if first_is_summary {
+            messages.len().saturating_sub(dropped)
+        } else {
+            messages.len().saturating_sub(1 + dropped)
+        };
+        Some(persisted)
     }
 }

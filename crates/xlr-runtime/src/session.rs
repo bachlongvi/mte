@@ -1355,7 +1355,19 @@ pub fn build_session_context(entries: &[SessionEntry], leaf_id: Option<&str>) ->
         .collect();
     let mut messages: Vec<Message> = Vec::with_capacity(body.len() + 1);
     if let Some(summary) = &latest_summary {
-        messages.push(Message::user(format_compaction_message(summary)));
+        let header = format_compaction_message(summary);
+        // A pending/retried user message may already carry the merged summary text as its
+        // persisted message entry; avoid duplicating the header on resume.
+        let already_carried = body.first().is_some_and(|entry| {
+            entry.message().is_some_and(|(message, _)| {
+                message.role == Role::User
+                    && (message.content_text() == header
+                        || message.content_text().starts_with(&format!("{header}\n\n")))
+            })
+        });
+        if !already_carried {
+            messages.push(Message::user(header));
+        }
     }
     let mut last_usage = None;
     for entry in &body {

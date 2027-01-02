@@ -313,14 +313,14 @@ impl Session {
         };
         if !outcome.aborted {
             if let Some((summary, tokens_before, tokens_after)) = compaction {
-                if self.persistence.record_compaction(
+                if let Some(persisted_len) = self.persistence.record_compaction(
                     self.agent.messages(),
                     &summary,
                     tokens_before,
                     tokens_after,
                     self.privacy.as_ref(),
                 ) {
-                    self.persisted_len = self.agent.messages().len();
+                    self.persisted_len = persisted_len;
                 }
             } else {
                 let end = self.agent.messages().len();
@@ -530,14 +530,14 @@ async fn execute_compact_command(session: &mut Session, cancel: &CancellationTok
     match result {
         Ok(None) => commands::format_nothing_to_compact(),
         Ok(Some(outcome)) => {
-            if session.persistence.record_compaction(
+            if let Some(persisted_len) = session.persistence.record_compaction(
                 session.agent.messages(),
                 &outcome.summary,
                 outcome.tokens_before,
                 outcome.tokens_after,
                 session.privacy.as_ref(),
             ) {
-                session.persisted_len = session.agent.messages().len();
+                session.persisted_len = persisted_len;
             }
             commands::format_compaction_result(
                 outcome.tokens_before,

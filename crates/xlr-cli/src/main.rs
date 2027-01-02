@@ -750,14 +750,14 @@ async fn run_print(flags: Flags, prompt: String) -> i32 {
         };
         if !outcome.aborted {
             if let Some((summary, tokens_before, tokens_after)) = last_compaction {
-                if persistence.record_compaction(
+                if let Some(persisted) = persistence.record_compaction(
                     agent.messages(),
                     &summary,
                     tokens_before,
                     tokens_after,
                     privacy.as_ref(),
                 ) {
-                    persisted_len = agent.messages().len();
+                    persisted_len = persisted;
                 }
             } else {
                 let end = agent.messages().len();

@@ -4195,3 +4195,83 @@ fn l3_print_model_summary_http_500_falls_back_to_deterministic_summary() {
         "{serialized}"
     );
 }
+
+#[test]
+fn l1_print_compaction_failure_never_persists_unanswered_tail_prompt() {
+    let server = FakeServer::start(|req, _index| {
+        if is_compaction_request(&req) {
+            ResponseSpec::sse(vec![
+                text_delta("Failure path summary."),
+                finish_chunk("stop"),
+                done_line(),
+            ])
+        } else {
+            ResponseSpec::raw(
+                500,
+                "application/json",
+                r#"{"error":{"message":"normal turn failed"}}"#,
+            )
+        }
+    });
+    let sandbox = Sandbox::new(&server.base_url(), &[]);
+    let session_id = "compactfail01";
+    let session_path = write_fixture_v2_session(&sandbox, session_id, LONG_TOOL_FIXTURE);
+    let output = run_cli(
+        &sandbox,
+        &[
+            "--config",
+            sandbox.config_str(),
+            "--resume",
+            session_id,
+            "--context-window",
+            "9000",
+            "-p",
+            "--json",
+            "unanswered prompt after compaction",
+        ],
+        None,
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let events = parse_ndjson(&String::from_utf8_lossy(&output.stdout));
+    assert!(events.iter().any(|event| event["type"] == "compaction"));
+    assert!(events.iter().any(|event| {
+        event["type"] == "error"
+            && event["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("normal turn failed")
+    }));
+
+    let session_text = fs::read_to_string(&session_path).unwrap();
+    let entries: Vec<Value> = session_text
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(
+        entries.iter().any(|entry| entry["type"] == "compaction"),
+        "{entries:?}"
+    );
+    let compaction_index = entries
+        .iter()
+        .position(|entry| entry["type"] == "compaction")
+        .unwrap();
+    for entry in entries[compaction_index + 1..]
+        .iter()
+        .filter(|entry| entry["type"] == "message")
+    {
+        let content = entry["message"]["content"].as_str().unwrap_or_default();
+        assert!(
+            !content.contains("unanswered prompt after compaction"),
+            "unanswered prompt must not be persisted: {entry}"
+        );
+        assert_ne!(
+            entry["message"]["role"], "user",
+            "session must not append an unanswered user message entry: {entry}"
+        );
+    }
+    let store = xlr_runtime::load_session(&session_path).unwrap();
+    let context = store.context();
+    let last = context.messages.last().expect("resumed messages");
+    assert_eq!(last.role, xlr_core::Role::Assistant);
+    assert!(!last.content_text().contains("unanswered prompt"));
+}

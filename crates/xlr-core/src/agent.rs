@@ -365,6 +365,7 @@ impl Agent {
             return Ok(());
         }
         let max_chars = Self::summary_max_chars(&budget);
+        let previous_messages = self.messages.clone();
         let outcome = compact_conversation(
             provider,
             cancel,
@@ -390,6 +391,10 @@ impl Agent {
         }
         if summary.is_some() || clipped {
             let tokens_after = estimate_request_tokens(system, &self.messages, tools);
+            if tokens_after >= tokens_before {
+                self.messages = previous_messages;
+                return Ok(());
+            }
             let only_clipped = summary.is_none();
             let summary = summary.unwrap_or_else(|| "Clipped oversized tool results.".to_string());
             emit_event(
