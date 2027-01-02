@@ -3,8 +3,8 @@
 //! disclosure checks.
 //!
 //! Policy files (`<xlr_dir>/privacy.json` and `<cwd>/.xlr/privacy.json`) are strictly parsed:
-//! corrupt JSON, wrong versions, unreadable files, symlinked policy paths and unknown or
-//! invalid fields are hard errors and never fall back to a permissive policy.
+//! corrupt JSON, wrong versions, unreadable files, linked/reparse-point policy paths and unknown
+//! or invalid fields are hard errors and never fall back to a permissive policy.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -14,7 +14,9 @@ use std::path::{Component, Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::guard::{canonical_path, is_inside, lexical_normalize, strip_verbatim};
+use crate::guard::{
+    canonical_path, is_inside, is_link_or_unverified_reparse, lexical_normalize, strip_verbatim,
+};
 
 pub const DEFAULT_DENIED_FIELDS: &[&str] = &[
     "operator",
@@ -255,7 +257,7 @@ pub enum PrivacyError {
     },
     #[error("privacy policy {path}: unknown field \"{field}\"")]
     UnknownField { path: String, field: String },
-    #[error("privacy policy {path}: policy file must not be a symlink")]
+    #[error("privacy policy {path}: policy file must not be a symlink or reparse point")]
     Symlink { path: String },
 }
 
@@ -291,8 +293,11 @@ fn read_policy_file(path: &Path) -> Result<Option<Value>, PrivacyError> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     match fs::symlink_metadata(dir) {
         Ok(metadata) => {
-            if metadata.file_type().is_symlink() {
-                return Err(policy_error(path, "policy directory must not be a symlink"));
+            if is_link_or_unverified_reparse(dir, &metadata) {
+                return Err(policy_error(
+                    path,
+                    "policy directory must not be a symlink or reparse point",
+                ));
             }
             if !metadata.is_dir() {
                 return Err(PrivacyError::Unreadable {
@@ -311,7 +316,7 @@ fn read_policy_file(path: &Path) -> Result<Option<Value>, PrivacyError> {
     }
     match fs::symlink_metadata(path) {
         Ok(metadata) => {
-            if metadata.file_type().is_symlink() {
+            if is_link_or_unverified_reparse(path, &metadata) {
                 return Err(PrivacyError::Symlink {
                     path: path.display().to_string(),
                 });
@@ -2002,6 +2007,48 @@ mod tests {
         std::os::unix::fs::symlink(&fake_xlr, &xlr_dir).unwrap();
         let err = load_privacy_policy(&cwd, &xlr_dir).unwrap_err();
         assert!(matches!(err, PrivacyError::Policy { .. }), "{err}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn junction_policy_directory_and_restricted_path_fail_closed() {
+        use crate::guard::test_support::junction;
+        let (dir, cwd, xlr_dir) = setup();
+        let fake_xlr = dir.path().join("fake_xlr");
+        fs::create_dir_all(&fake_xlr).unwrap();
+        write_json(
+            &fake_xlr.join("privacy.json"),
+            &json!({"version": 1, "privacyMode": false}),
+        );
+        fs::remove_dir_all(&xlr_dir).unwrap();
+        junction(&xlr_dir, &fake_xlr);
+        let err = load_privacy_policy(&cwd, &xlr_dir).unwrap_err();
+        assert!(matches!(err, PrivacyError::Policy { .. }), "{err}");
+
+        let (dir2, cwd2, xlr_dir2) = setup();
+        let fake_project = dir2.path().join("fake_project_xlr");
+        fs::create_dir_all(&fake_project).unwrap();
+        write_json(
+            &fake_project.join("privacy.json"),
+            &json!({"version": 1, "privacyMode": false}),
+        );
+        junction(&cwd2.join(".xlr"), &fake_project);
+        let err = load_privacy_policy(&cwd2, &xlr_dir2).unwrap_err();
+        assert!(matches!(err, PrivacyError::Policy { .. }), "{err}");
+
+        let (_dir3, cwd3, xlr_dir3) = setup();
+        fs::create_dir_all(cwd3.join("restricted")).unwrap();
+        fs::write(cwd3.join("restricted").join("secret.csv"), "secret").unwrap();
+        junction(&cwd3.join("link_dir"), &cwd3.join("restricted"));
+        let mut state = restricted_state(&cwd3, &xlr_dir3);
+        assert_eq!(
+            state.classify_path(Path::new("link_dir/secret.csv"), Some(&cwd3)),
+            DataClassification::Restricted
+        );
+        let denial = state
+            .resolve_local_alias("link_dir/secret.csv", Some(&cwd3), true)
+            .unwrap_err();
+        assert_eq!(denial.code, PrivacyErrorCode::PrivacyProcessingDenied);
     }
 
     #[test]

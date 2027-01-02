@@ -7,7 +7,10 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::guard::{canonical_path, is_inside, lexical_normalize, strip_verbatim};
+use crate::guard::{
+    LinkState, canonical_path, is_inside, is_link_or_unverified_reparse,
+    is_link_or_unverified_reparse_path, lexical_normalize, link_state, strip_verbatim,
+};
 
 pub const MAX_INDEX_CHARS: usize = 2_000;
 pub const GLOBAL_DIR_NAME: &str = "_global";
@@ -167,25 +170,40 @@ pub fn global_memory_dir(xlr_dir: &Path) -> PathBuf {
 }
 
 pub fn read_index_file(dir: &Path) -> Result<Option<String>, String> {
+    if is_link_or_unverified_reparse_path(dir) {
+        return Err(format!(
+            "memory directory must not be a symlink or reparse point: {}",
+            dir.display()
+        ));
+    }
     let file = dir.join("index.md");
     let metadata = match fs::symlink_metadata(&file) {
         Ok(metadata) => metadata,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(format!("cannot read {}: {err}", file.display())),
     };
-    if metadata.file_type().is_dir() {
-        return Err(format!("cannot read {}: is a directory", file.display()));
-    }
-    if metadata.file_type().is_symlink() {
-        let real = fs::canonicalize(&file)
-            .map_err(|err| format!("cannot read {}: {err}", file.display()))?;
-        let real_dir = fs::canonicalize(dir).unwrap_or_else(|_| canonical_path(dir));
-        if !is_inside(&real_dir, &real) {
+    match link_state(&file, &metadata) {
+        LinkState::Regular => {}
+        LinkState::Link => {
+            let real = fs::canonicalize(&file)
+                .map_err(|err| format!("cannot read {}: {err}", file.display()))?;
+            let real_dir = fs::canonicalize(dir).unwrap_or_else(|_| canonical_path(dir));
+            if !is_inside(&real_dir, &real) {
+                return Err(format!(
+                    "memory path escapes the memory directory: {}",
+                    file.display()
+                ));
+            }
+        }
+        LinkState::UnverifiedReparse => {
             return Err(format!(
-                "memory path escapes the memory directory: {}",
+                "cannot read {}: unverifiable reparse point",
                 file.display()
             ));
         }
+    }
+    if metadata.file_type().is_dir() {
+        return Err(format!("cannot read {}: is a directory", file.display()));
     }
     let text = fs::read_to_string(&file)
         .map_err(|err| format!("cannot read {}: {err}", file.display()))?;
@@ -274,6 +292,15 @@ pub fn read_combined_memory_index_with_budget(
     xlr_dir: &Path,
     max_chars: usize,
 ) -> Result<Option<String>, String> {
+    let memory_root = xlr_dir.join("memory");
+    if let Ok(metadata) = fs::symlink_metadata(&memory_root)
+        && is_link_or_unverified_reparse(&memory_root, &metadata)
+    {
+        return Err(format!(
+            "memory directory must not be a symlink or reparse point: {}",
+            memory_root.display()
+        ));
+    }
     let project = read_index_file(&memory_dir(cwd, xlr_dir))?;
     let global = read_index_file(&global_memory_dir(xlr_dir))?;
     Ok(combine_memory_index(
@@ -386,6 +413,37 @@ mod tests {
         assert!(combined.contains("`decisions`"));
         assert!(combined.contains("## Global"));
         assert!(combined.contains("`preferences`"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rejects_junction_memory_directory_and_root() {
+        use crate::guard::test_support::junction;
+        let dir = tempfile::tempdir().unwrap();
+        let xlr_dir = dir.path().join("xlr");
+        let cwd = dir.path().join("work");
+        fs::create_dir_all(&cwd).unwrap();
+        let outside = dir.path().join("outside-memory");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("index.md"), "secret").unwrap();
+        let project_dir = memory_dir(&cwd, &xlr_dir);
+        fs::create_dir_all(project_dir.parent().unwrap()).unwrap();
+        junction(&project_dir, &outside);
+        let err = read_combined_memory_index(&cwd, &xlr_dir).unwrap_err();
+        assert!(err.contains("memory"), "{err}");
+
+        let dir2 = tempfile::tempdir().unwrap();
+        let xlr_dir2 = dir2.path().join("xlr");
+        let cwd2 = dir2.path().join("work");
+        fs::create_dir_all(&xlr_dir2).unwrap();
+        fs::create_dir_all(&cwd2).unwrap();
+        let outside_root = dir2.path().join("outside-root");
+        let encoded_dir = outside_root.join(encode_project_path(&cwd2));
+        fs::create_dir_all(&encoded_dir).unwrap();
+        fs::write(encoded_dir.join("index.md"), "secret").unwrap();
+        junction(&xlr_dir2.join("memory"), &outside_root);
+        let err = read_combined_memory_index(&cwd2, &xlr_dir2).unwrap_err();
+        assert!(err.contains("memory"), "{err}");
     }
 
     #[cfg(unix)]

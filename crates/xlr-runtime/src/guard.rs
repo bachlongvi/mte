@@ -37,6 +37,64 @@ pub fn lexical_normalize(path: &Path) -> PathBuf {
     out
 }
 
+/// How a filesystem entry relates to links/reparse points for no-follow checks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LinkState {
+    /// Ordinary file, directory, or other non-link entry.
+    Regular,
+    /// Symlink, or on Windows an NTFS junction/symlink resolvable with `read_link`.
+    Link,
+    /// Windows reparse point whose link target could not be read (for example another tag).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    UnverifiedReparse,
+}
+
+impl LinkState {
+    /// Strict no-follow checks reject both resolved links and unverified reparse points.
+    pub(crate) fn blocks_no_follow(self) -> bool {
+        !matches!(self, LinkState::Regular)
+    }
+}
+
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+/// Classify a filesystem entry using `symlink_metadata` metadata.
+///
+/// Unix keeps the exact `metadata.file_type().is_symlink()` contract. On Windows, symlinks
+/// and reparse points whose target can be read with `std::fs::read_link` (such as NTFS
+/// directory junctions) are `Link`; other reparse points are `UnverifiedReparse` so strict
+/// no-follow checks can fail closed without assuming every reparse point is a symlink.
+pub(crate) fn link_state(path: &Path, metadata: &fs::Metadata) -> LinkState {
+    if metadata.file_type().is_symlink() {
+        return LinkState::Link;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return if fs::read_link(path).is_ok() {
+                LinkState::Link
+            } else {
+                LinkState::UnverifiedReparse
+            };
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = path;
+    LinkState::Regular
+}
+
+pub(crate) fn is_link_or_unverified_reparse(path: &Path, metadata: &fs::Metadata) -> bool {
+    link_state(path, metadata).blocks_no_follow()
+}
+
+pub(crate) fn is_link_or_unverified_reparse_path(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|metadata| is_link_or_unverified_reparse(path, &metadata))
+        .unwrap_or(false)
+}
+
 fn resolve_real_path(path: &Path) -> Result<PathBuf, String> {
     let abs = lexical_normalize(&absolute_path(path));
     let mut suffix: Vec<std::ffi::OsString> = Vec::new();
@@ -51,7 +109,7 @@ fn resolve_real_path(path: &Path) -> Result<PathBuf, String> {
             }
             Err(_) => {
                 if let Ok(meta) = fs::symlink_metadata(&current)
-                    && meta.file_type().is_symlink()
+                    && is_link_or_unverified_reparse(&current, &meta)
                 {
                     return Err(format!(
                         "{}: unresolvable link (outside working directory?)",
@@ -164,15 +222,9 @@ pub fn real_target_in(
     real_target_in_with_opts(cwd, display_path, protected_paths, &[])
 }
 
-fn is_symlink_path(path: &Path) -> bool {
-    fs::symlink_metadata(path)
-        .map(|meta| meta.file_type().is_symlink())
-        .unwrap_or(false)
-}
-
 /// Like [`real_target_in`], with additional read-only directories outside `cwd` (for the memory
-/// index directory and skill files). Allowed directories must not themselves be symlinks, and a
-/// resolved target must stay inside the allowed directory.
+/// index directory and skill files). Allowed directories must not themselves be links or
+/// unverified reparse points, and a resolved target must stay inside the allowed directory.
 pub fn real_target_in_with_opts(
     cwd: &Path,
     display_path: &str,
@@ -201,7 +253,7 @@ pub fn real_target_in_with_opts(
         real
     } else if let Some(dir) = allowed_read_dirs.iter().find(|dir| {
         let abs_dir = lexical_normalize(&absolute_path(dir));
-        !is_symlink_path(&abs_dir)
+        !is_link_or_unverified_reparse_path(&abs_dir)
             && (is_inside(&abs_dir, &lexical) || is_inside(&canonical_path(&abs_dir), &lexical))
     }) {
         let abs_dir = lexical_normalize(&absolute_path(dir));
@@ -248,10 +300,8 @@ pub fn reject_special_file(real: &Path, display_path: &str) -> Result<(), String
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(err) => return Err(format!("cannot access {display_path}: {err}")),
     };
+    reject_linked_target(real, &metadata, display_path)?;
     let file_type = metadata.file_type();
-    if file_type.is_symlink() {
-        return Err(format!("refusing to follow symlink: {display_path}"));
-    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::FileTypeExt;
@@ -265,8 +315,24 @@ pub fn reject_special_file(real: &Path, display_path: &str) -> Result<(), String
             ));
         }
     }
-    let _ = metadata;
+    let _ = file_type;
     Ok(())
+}
+
+fn reject_linked_target(
+    path: &Path,
+    metadata: &fs::Metadata,
+    display_path: &str,
+) -> Result<(), String> {
+    match link_state(path, metadata) {
+        LinkState::Regular => Ok(()),
+        LinkState::Link => Err(format!(
+            "refusing to follow symlink or junction: {display_path}"
+        )),
+        LinkState::UnverifiedReparse => Err(format!(
+            "refusing to follow unverifiable reparse point: {display_path}"
+        )),
+    }
 }
 
 /// Snapshot of a write target used to bind interactive approval to reviewed contents,
@@ -323,10 +389,8 @@ pub fn capture_target_state(
         }
         Err(err) => return Err(format!("cannot access {display_path}: {err}")),
     };
+    reject_linked_target(real, &metadata, display_path)?;
     let file_type = metadata.file_type();
-    if file_type.is_symlink() {
-        return Err(format!("refusing to follow symlink: {display_path}"));
-    }
     if file_type.is_dir() {
         return Err(format!(
             "EISDIR: illegal operation on a directory, write '{}'",
@@ -411,13 +475,22 @@ pub fn replace_file(real: &Path, bytes: &[u8]) -> Result<usize, String> {
     }
     let old = match fs::symlink_metadata(real) {
         Ok(metadata) => {
-            let file_type = metadata.file_type();
-            if file_type.is_symlink() {
-                return Err(format!(
-                    "{}: refusing to write through a symlink",
-                    real.display()
-                ));
+            match link_state(real, &metadata) {
+                LinkState::Regular => {}
+                LinkState::Link => {
+                    return Err(format!(
+                        "{}: refusing to write through a symlink or junction",
+                        real.display()
+                    ));
+                }
+                LinkState::UnverifiedReparse => {
+                    return Err(format!(
+                        "{}: refusing to write through an unverifiable reparse point",
+                        real.display()
+                    ));
+                }
             }
+            let file_type = metadata.file_type();
             if file_type.is_dir() {
                 return Err(format!(
                     "EISDIR: illegal operation on a directory, write '{}'",
@@ -591,6 +664,40 @@ pub fn child_env(api_key: Option<&str>) -> BTreeMap<String, String> {
     child_env_from(std::env::vars(), api_key)
 }
 
+#[cfg(all(test, windows))]
+pub(crate) mod test_support {
+    use std::path::Path;
+    use std::process::Command;
+
+    /// Create an unprivileged NTFS directory junction (`cmd /C mklink /J`).
+    pub(crate) fn junction(link: &Path, target: &Path) {
+        assert!(
+            !link.exists(),
+            "junction link already exists: {}",
+            link.display()
+        );
+        let output = Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .expect("failed to run cmd /C mklink /J");
+        assert!(
+            output.status.success(),
+            "mklink /J {} -> {} failed: {}{}",
+            link.display(),
+            target.display(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            link.exists(),
+            "junction was not created: {}",
+            link.display()
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -712,6 +819,82 @@ mod tests {
             "{fifo_err}"
         );
         let _ = dir;
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_junction_escape_dangling_and_protected_config_are_rejected() {
+        use super::test_support::junction;
+        let (dir, cwd, outside) = setup();
+        let protected = vec![];
+
+        junction(&cwd.join("escape-dir"), &outside);
+        let err = real_target_in(&cwd, "escape-dir/secret.txt", &protected).unwrap_err();
+        assert!(err.contains("outside the working directory"), "{err}");
+
+        let gone = dir.path().join("gone");
+        fs::create_dir_all(&gone).unwrap();
+        junction(&cwd.join("dangling-dir"), &gone);
+        fs::remove_dir(&gone).unwrap();
+        let err = real_target_in(&cwd, "dangling-dir/file.txt", &protected).unwrap_err();
+        assert!(
+            err.contains("unresolvable link") || err.contains("outside the working directory"),
+            "{err}"
+        );
+
+        let config_dir = cwd.join("protected-config");
+        fs::create_dir_all(&config_dir).unwrap();
+        let cfg = config_dir.join("custom-config");
+        fs::write(&cfg, "SECRET=1").unwrap();
+        let protected = vec![canonical_path(&cfg)];
+        junction(&cwd.join("cfg-link"), &config_dir);
+        let err = real_target_in(&cwd, "cfg-link/custom-config", &protected).unwrap_err();
+        assert!(err.contains("protected"), "{err}");
+
+        let real_memory = dir.path().join("real-memory");
+        fs::create_dir_all(&real_memory).unwrap();
+        fs::write(real_memory.join("index.md"), "index").unwrap();
+        let link_memory = dir.path().join("link-memory");
+        junction(&link_memory, &real_memory);
+        let err = real_target_in_with_opts(
+            &cwd,
+            link_memory.join("index.md").to_str().unwrap(),
+            &[],
+            &[link_memory],
+        )
+        .unwrap_err();
+        assert!(err.contains("outside the working directory"), "{err}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_junction_is_rejected_by_special_file_state_and_replace() {
+        use super::test_support::junction;
+        let (_dir, cwd, outside) = setup();
+        let link = cwd.join("linked-dir");
+        junction(&link, &outside);
+        let reject = reject_special_file(&link, "linked-dir").unwrap_err();
+        assert!(
+            reject.contains("symlink") || reject.contains("reparse"),
+            "{reject}"
+        );
+        let capture = capture_target_state(&link, "linked-dir").unwrap_err();
+        assert!(
+            capture.contains("symlink") || capture.contains("reparse"),
+            "{capture}"
+        );
+        let replace = replace_file(&link, b"x").unwrap_err();
+        assert!(
+            replace.contains("symlink") || replace.contains("reparse"),
+            "{replace}"
+        );
+    }
+
+    #[test]
+    fn link_state_blocks_no_follow_contract() {
+        assert!(!LinkState::Regular.blocks_no_follow());
+        assert!(LinkState::Link.blocks_no_follow());
+        assert!(LinkState::UnverifiedReparse.blocks_no_follow());
     }
 
     #[test]

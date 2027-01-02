@@ -1028,6 +1028,49 @@ mod tests {
         assert!(!state.lock().unwrap().is_tainted());
     }
 
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn privacy_denies_junction_inside_workspace_to_restricted_file() {
+        use crate::guard::test_support::junction;
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("work");
+        std::fs::create_dir_all(cwd.join("restricted")).unwrap();
+        std::fs::write(cwd.join("restricted/secret.txt"), "JUNCTION_SECRET_BODY").unwrap();
+        junction(&cwd.join("linkdir"), &cwd.join("restricted"));
+        let (runtime, state) = privacy_runtime(&cwd, restricted_policy());
+        let outcome = execute_tool(&runtime, "read", json!({"path": "linkdir/secret.txt"})).await;
+        assert!(outcome.is_error, "{}", outcome.result);
+        assert!(
+            outcome.result.contains("PRIVACY_PROCESSING_DENIED"),
+            "{}",
+            outcome.result
+        );
+        assert!(!outcome.result.contains("JUNCTION_SECRET_BODY"));
+        assert!(!state.lock().unwrap().is_tainted());
+
+        let outcome = execute_tool(&runtime, "glob", json!({"pattern": "**/*"})).await;
+        assert!(!outcome.is_error, "{}", outcome.result);
+        assert!(!outcome.result.contains("secret.txt"), "{}", outcome.result);
+        assert!(
+            !outcome.result.contains("JUNCTION_SECRET_BODY"),
+            "{}",
+            outcome.result
+        );
+        let outcome = execute_tool(
+            &runtime,
+            "search",
+            json!({"pattern": "JUNCTION_SECRET_BODY"}),
+        )
+        .await;
+        assert!(!outcome.is_error, "{}", outcome.result);
+        assert!(
+            !outcome.result.contains("JUNCTION_SECRET_BODY"),
+            "{}",
+            outcome.result
+        );
+        assert!(!state.lock().unwrap().is_tainted());
+    }
+
     #[tokio::test]
     async fn privacy_search_and_glob_skip_restricted_paths_without_processing_grant() {
         let dir = tempfile::tempdir().unwrap();

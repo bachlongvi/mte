@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::guard::is_inside;
+use crate::guard::{LinkState, is_inside, is_link_or_unverified_reparse, link_state};
 
 pub const MAX_SKILLS_INDEX_CHARS: usize = 2_000;
 pub const MAX_DESC_CHARS: usize = 200;
@@ -195,7 +195,7 @@ fn safe_skills_root(base: &Path, root: &Path) -> Option<PathBuf> {
     let xlr_dir = root.parent()?;
     for candidate in [xlr_dir, root] {
         let metadata = fs::symlink_metadata(candidate).ok()?;
-        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        if is_link_or_unverified_reparse(candidate, &metadata) || !metadata.is_dir() {
             return None;
         }
     }
@@ -231,28 +231,34 @@ fn scan_scope(base: &Path, root: &Path, scope: SkillScope) -> Vec<SkillEntry> {
             Ok(metadata) => metadata,
             Err(_) => continue,
         };
-        if metadata.file_type().is_symlink() {
-            if scope == SkillScope::Project {
-                continue;
-            }
-            let Ok(real) = fs::canonicalize(path) else {
-                continue;
-            };
-            if !is_inside(&real_root, &real) {
-                continue;
-            }
-            let is_dir = fs::metadata(&real).map(|m| m.is_dir()).unwrap_or(false);
-            let is_file = fs::metadata(&real)
-                .map(|m| m.is_file() && name.ends_with(".md"))
-                .unwrap_or(false);
-            if is_dir {
-                if let Some(entry) = load_dir_skill(&real_root, &real, name, scope) {
-                    insert_candidate(&mut found, entry, true);
+        match link_state(path, &metadata) {
+            LinkState::UnverifiedReparse => continue,
+            LinkState::Link => {
+                if scope == SkillScope::Project {
+                    continue;
                 }
-            } else if is_file && let Some(entry) = load_file_skill(&real_root, path, name, scope) {
-                insert_candidate(&mut found, entry, false);
+                let Ok(real) = fs::canonicalize(path) else {
+                    continue;
+                };
+                if !is_inside(&real_root, &real) {
+                    continue;
+                }
+                let is_dir = fs::metadata(&real).map(|m| m.is_dir()).unwrap_or(false);
+                let is_file = fs::metadata(&real)
+                    .map(|m| m.is_file() && name.ends_with(".md"))
+                    .unwrap_or(false);
+                if is_dir {
+                    if let Some(entry) = load_dir_skill(&real_root, &real, name, scope) {
+                        insert_candidate(&mut found, entry, true);
+                    }
+                } else if is_file
+                    && let Some(entry) = load_file_skill(&real_root, path, name, scope)
+                {
+                    insert_candidate(&mut found, entry, false);
+                }
+                continue;
             }
-            continue;
+            LinkState::Regular => {}
         }
         if metadata.is_dir() {
             if let Some(entry) = load_dir_skill(&real_root, path, name, scope) {
@@ -296,16 +302,22 @@ fn load_dir_skill(
     }
     let entry_path = dir.join("SKILL.md");
     let metadata = fs::symlink_metadata(&entry_path).ok()?;
-    if metadata.file_type().is_symlink() {
-        if scope == SkillScope::Project {
-            return None;
+    match link_state(&entry_path, &metadata) {
+        LinkState::UnverifiedReparse => return None,
+        LinkState::Link => {
+            if scope == SkillScope::Project {
+                return None;
+            }
+            let real = fs::canonicalize(&entry_path).ok()?;
+            if !is_inside(real_root, &real) {
+                return None;
+            }
         }
-        let real = fs::canonicalize(&entry_path).ok()?;
-        if !is_inside(real_root, &real) {
-            return None;
+        LinkState::Regular => {
+            if !metadata.is_file() {
+                return None;
+            }
         }
-    } else if !metadata.is_file() {
-        return None;
     }
     let real = fs::canonicalize(&entry_path).ok()?;
     let real_dir = fs::canonicalize(dir).ok()?;
@@ -689,6 +701,37 @@ mod tests {
         );
         assert!(index.contains("more skill"), "trailer missing: {index}");
         assert!(index.contains("(+"), "trailer missing: {index}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rejects_junction_skills_root_and_project_skills() {
+        use crate::guard::test_support::junction;
+        let (dir, cwd, xlr_dir) = setup();
+        let outside = dir.path().join("outside-skills");
+        fs::create_dir_all(outside.join("evil")).unwrap();
+        fs::write(
+            outside.join("evil").join("SKILL.md"),
+            "---\ndescription: Escape\n---\n",
+        )
+        .unwrap();
+        let global_skills = xlr_dir.join("skills");
+        junction(&global_skills, &outside);
+        let project_skills = cwd.join(".xlr").join("skills");
+        fs::create_dir_all(&project_skills).unwrap();
+        junction(&project_skills.join("evil"), &outside.join("evil"));
+        assert!(discover_skills(&cwd, &xlr_dir).is_empty());
+
+        let (dir2, cwd2, xlr_dir2) = setup();
+        let outside_xlr = dir2.path().join("outside-xlr");
+        fs::create_dir_all(outside_xlr.join("skills").join("evil")).unwrap();
+        fs::write(
+            outside_xlr.join("skills").join("evil").join("SKILL.md"),
+            "---\ndescription: Escape\n---\n",
+        )
+        .unwrap();
+        junction(&cwd2.join(".xlr"), &outside_xlr);
+        assert!(discover_skills(&cwd2, &xlr_dir2).is_empty());
     }
 
     #[cfg(unix)]

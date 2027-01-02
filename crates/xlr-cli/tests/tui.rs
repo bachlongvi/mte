@@ -1388,6 +1388,18 @@ fn apply_invalid_privacy_policy(sandbox: &Sandbox, case: &str) {
             fs::remove_dir_all(&global_dir).unwrap();
             std::os::unix::fs::symlink(&real_dir, &global_dir).unwrap();
         }
+        #[cfg(windows)]
+        "global-junction-dir" => {
+            let real_dir = sandbox._dir.path().join("real-xlr");
+            fs::create_dir_all(&real_dir).unwrap();
+            fs::write(
+                real_dir.join("privacy.json"),
+                r#"{"version": 1, "privacyMode": false}"#,
+            )
+            .unwrap();
+            fs::remove_dir_all(&global_dir).unwrap();
+            support::junction(&global_dir, &real_dir);
+        }
         other => panic!("unknown invalid policy case: {other}"),
     }
 }
@@ -1407,6 +1419,10 @@ fn invalid_privacy_policy_cases() -> Vec<&'static str> {
     {
         cases.push("global-symlink-file");
         cases.push("global-symlink-dir");
+    }
+    #[cfg(windows)]
+    {
+        cases.push("global-junction-dir");
     }
     cases
 }
@@ -1612,6 +1628,55 @@ fn l4_interactive_privacy_grants_taint_persistence_disclosure_and_clear() {
         !third_json.contains("TOPSECRET_INTERACTIVE_DATA"),
         "clean session after /clear must not carry restricted content: {third_json}"
     );
+}
+
+#[cfg(windows)]
+#[test]
+fn l1_interactive_privacy_junction_to_restricted_file_is_denied() {
+    let server = FakeServer::start(|_req, index| {
+        if index == 0 {
+            ResponseSpec::sse(vec![
+                tool_call_chunk("call_read", "read", r#"{"path":"linkdir/secret.csv"}"#, 0),
+                finish_chunk("tool_calls"),
+                done_line(),
+            ])
+        } else {
+            ResponseSpec::sse(vec![
+                text_delta("checked"),
+                finish_chunk("stop"),
+                done_line(),
+            ])
+        }
+    });
+    let sandbox = Sandbox::new(&server.base_url(), &[]);
+    write_project_privacy_policy(
+        &sandbox,
+        r#"{"version":1,"restrictedPaths":["restricted","restricted/**"]}"#,
+    );
+    fs::create_dir_all(sandbox.work.join("restricted")).unwrap();
+    fs::write(
+        sandbox.work.join("restricted/secret.csv"),
+        "JUNCTION_SECRET_BODY\n",
+    )
+    .unwrap();
+    support::junction(
+        &sandbox.work.join("linkdir"),
+        &sandbox.work.join("restricted"),
+    );
+    let output = run_line_cli(
+        &sandbox,
+        &["--config", sandbox.config_str(), "--yes"],
+        "read link\n/exit\n",
+    );
+    assert!(
+        output.status.success(),
+        "exit={:?} stderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(stdout.contains("PRIVACY_PROCESSING_DENIED"), "{stdout}");
+    assert!(!stdout.contains("JUNCTION_SECRET_BODY"), "{stdout}");
 }
 
 #[test]

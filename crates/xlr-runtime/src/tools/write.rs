@@ -267,6 +267,28 @@ mod tests {
         assert_eq!(fs::read_to_string(&outside).unwrap(), "outside");
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn refuses_escaping_junction() {
+        use crate::guard::test_support::junction;
+        let (dir, cwd) = setup();
+        let outside_dir = dir.path().join("outside-dir");
+        fs::create_dir_all(&outside_dir).unwrap();
+        fs::write(outside_dir.join("outside.txt"), "outside").unwrap();
+        junction(&cwd.join("linkdir"), &outside_dir);
+        let err = run_write(
+            &cwd,
+            &[],
+            &json!({"path": "linkdir/outside.txt", "content": "x"}),
+        )
+        .unwrap_err();
+        assert!(err.contains("outside the working directory"), "{err}");
+        assert_eq!(
+            fs::read_to_string(outside_dir.join("outside.txt")).unwrap(),
+            "outside"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn refuses_fifo_without_reading_or_writing_it() {

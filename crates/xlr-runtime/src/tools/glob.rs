@@ -10,6 +10,8 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 use xlr_core::ToolSchema;
 
+#[cfg(windows)]
+use crate::guard::is_link_or_unverified_reparse_path;
 use crate::guard::{
     canonical_path, is_inside, is_protected_basename, is_protected_path, real_target_in,
 };
@@ -41,6 +43,16 @@ pub fn schema() -> ToolSchema {
 
 fn normalize(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
+}
+
+#[cfg(windows)]
+fn entry_is_link(entry: &ignore::DirEntry) -> bool {
+    entry.path_is_symlink() || is_link_or_unverified_reparse_path(entry.path())
+}
+
+#[cfg(not(windows))]
+fn entry_is_link(entry: &ignore::DirEntry) -> bool {
+    entry.path_is_symlink()
 }
 
 pub fn run_glob(
@@ -130,7 +142,7 @@ pub fn run_glob_with_privacy(
             if name == ".git" || is_protected_basename(&name) {
                 return false;
             }
-            !entry.path_is_symlink()
+            !entry_is_link(entry)
         });
 
     let mut results: Vec<String> = Vec::new();
@@ -300,13 +312,19 @@ mod tests {
             &[("a.txt", "a"), (".env", "secret"), ("providers.json", "{}")],
             false,
         );
-        #[cfg(unix)]
         {
             let outside = _dir.path().join("outside");
             fs::create_dir_all(&outside).unwrap();
             fs::write(outside.join("leak.txt"), "leak").unwrap();
-            std::os::unix::fs::symlink(&outside, cwd.join("linkdir")).unwrap();
-            std::os::unix::fs::symlink(outside.join("leak.txt"), cwd.join("leak.txt")).unwrap();
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&outside, cwd.join("linkdir")).unwrap();
+                std::os::unix::fs::symlink(outside.join("leak.txt"), cwd.join("leak.txt")).unwrap();
+            }
+            #[cfg(windows)]
+            {
+                crate::guard::test_support::junction(&cwd.join("linkdir"), &outside);
+            }
         }
         assert!(run_glob(&cwd, &[], &json!({"pattern": "../*"}), &canceled()).is_err());
         assert!(run_glob(&cwd, &[], &json!({"pattern": "/etc/*"}), &canceled()).is_err());

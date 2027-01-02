@@ -16,6 +16,8 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 use xlr_core::ToolSchema;
 
+#[cfg(windows)]
+use crate::guard::is_link_or_unverified_reparse_path;
 use crate::guard::{
     canonical_path, is_inside, is_protected_basename, is_protected_path, real_target_in,
 };
@@ -163,6 +165,16 @@ impl Sink for MatchSink<'_> {
 
 fn normalize_rel_path(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
+}
+
+#[cfg(windows)]
+fn entry_is_link(entry: &ignore::DirEntry) -> bool {
+    entry.path_is_symlink() || is_link_or_unverified_reparse_path(entry.path())
+}
+
+#[cfg(not(windows))]
+fn entry_is_link(entry: &ignore::DirEntry) -> bool {
+    entry.path_is_symlink()
 }
 
 fn search_one_file(
@@ -327,10 +339,7 @@ pub fn run_search_with_privacy(
                 if name == ".git" || is_protected_basename(&name) {
                     return false;
                 }
-                if entry.path_is_symlink() {
-                    return false;
-                }
-                true
+                !entry_is_link(entry)
             });
 
         for entry in builder.build() {
@@ -521,12 +530,18 @@ mod tests {
             ],
             false,
         );
-        #[cfg(unix)]
         {
             let outside = _dir.path().join("outside");
             fs::create_dir_all(&outside).unwrap();
             fs::write(outside.join("leak.txt"), "needle outside\n").unwrap();
-            std::os::unix::fs::symlink(outside.join("leak.txt"), cwd.join("link.txt")).unwrap();
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(outside.join("leak.txt"), cwd.join("link.txt")).unwrap();
+            }
+            #[cfg(windows)]
+            {
+                crate::guard::test_support::junction(&cwd.join("linkdir"), &outside);
+            }
         }
         let out = run_search(&cwd, &[], &json!({"pattern": "needle"}), &canceled()).unwrap();
         assert!(out.contains("a.txt:1:needle here"));
