@@ -26,8 +26,8 @@ use tokio_util::sync::CancellationToken;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 use xlr_core::{
-    Agent, AgentConfig, AgentEvent, ApprovalPreview, ApproveFn, ApprovePreviewFn, ContextBudget,
-    Protocol, RunOutcome, ToolCall, ToolExecutor, Usage, build_system_prompt,
+    Agent, AgentConfig, AgentEvent, ApprovalGrant, ApprovalPreview, ApproveFn, ContextBudget,
+    PreviewApprover, Protocol, RunOutcome, ToolCall, ToolExecutor, Usage, build_system_prompt,
 };
 use xlr_providers::{ProviderConfig, UnifiedProvider};
 use xlr_runtime::{
@@ -191,7 +191,7 @@ struct Session {
     tools: ToolRuntime,
     agent: Agent,
     approver: ApproveFn,
-    preview_approver: Option<ApprovePreviewFn>,
+    preview_approver: Option<Arc<dyn PreviewApprover>>,
     always_approved: Arc<Mutex<HashSet<String>>>,
     usage: UsageTotals,
     privacy: Arc<Mutex<PrivacySessionState>>,
@@ -220,7 +220,7 @@ impl Session {
         provider: PrivacyProvider<UnifiedProvider>,
         tools: ToolRuntime,
         approver: ApproveFn,
-        preview_approver: Option<ApprovePreviewFn>,
+        preview_approver: Option<Arc<dyn PreviewApprover>>,
         always_approved: Arc<Mutex<HashSet<String>>>,
         plan_mode: bool,
         privacy: Arc<Mutex<PrivacySessionState>>,
@@ -1124,12 +1124,11 @@ pub async fn run_interactive(options: InteractiveOptions) -> i32 {
         } else {
             Arc::new(|_, _| Err(crate::DENY_HINT.to_string()))
         };
-        let preview_approver: Option<ApprovePreviewFn> = if !options.yes && tty {
-            let always = always_approved.clone();
-            let router = router.clone();
-            let color = !theme::no_color(true);
-            Some(Arc::new(move |call, _args, preview, stale| {
-                prompt_tty_approval(call, preview, stale, &always, &router, color)
+        let preview_approver: Option<Arc<dyn PreviewApprover>> = if !options.yes && tty {
+            Some(Arc::new(TtyPreviewApprover {
+                always: always_approved.clone(),
+                router: router.clone(),
+                color: !theme::no_color(true),
             }))
         } else {
             None
@@ -1899,7 +1898,22 @@ impl TtyControl {
     }
 }
 
-/// Escape terminal controls while preserving line boundaries, tabs, and significant whitespace.
+/// Unicode bidirectional formatting controls and BOM are invisible but can reorder or alter
+/// rendered text (Trojan Source); escape them alongside terminal controls.
+fn is_invisible_format_control(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061c}'
+            | '\u{200e}'
+            | '\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{feff}'
+    )
+}
+
+/// Escape terminal controls and invisible Unicode format controls while preserving line
+/// boundaries, tabs, and significant whitespace.
 fn escape_terminal_controls_preserve_layout(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {
@@ -1907,7 +1921,7 @@ fn escape_terminal_controls_preserve_layout(text: &str) -> String {
             '\n' => out.push('\n'),
             '\t' => out.push('\t'),
             '\r' => out.push_str("\\r"),
-            c if c.is_control() => {
+            c if c.is_control() || is_invisible_format_control(c) => {
                 let code = c as u32;
                 if code <= 0xff {
                     out.push_str(&format!("\\x{code:02x}"));
@@ -1946,6 +1960,9 @@ fn shell_command_preview(call: &ToolCall) -> String {
 }
 
 /// Prompt inline in the TTY and block until the user chooses `y`, `n`/Esc/Ctrl+C, or `a`.
+///
+/// `Always` is returned as a grant; the agent commits it only after revalidating the prepared
+/// operation, so a stale approval can never leak a session-wide grant.
 fn prompt_tty_approval(
     call: &ToolCall,
     preview: Option<&ApprovalPreview>,
@@ -1953,7 +1970,7 @@ fn prompt_tty_approval(
     always: &Mutex<HashSet<String>>,
     router: &ApprovalRouter,
     color: bool,
-) -> Result<(), String> {
+) -> Result<ApprovalGrant, String> {
     if router.is_aborted() {
         return Err("aborted".to_string());
     }
@@ -1973,7 +1990,7 @@ fn prompt_tty_approval(
         return if router.is_aborted() {
             Err("aborted".to_string())
         } else {
-            Ok(())
+            Ok(ApprovalGrant::Once)
         };
     }
     let detail = tool_arg_text(call);
@@ -2028,34 +2045,64 @@ fn prompt_tty_approval(
             if router.is_aborted() {
                 Err("aborted".to_string())
             } else {
-                Ok(())
+                Ok(ApprovalGrant::Once)
             }
         }
         ApprovalChoice::No => Err(String::new()),
         ApprovalChoice::Always => {
             if router.is_aborted() {
-                return Err("aborted".to_string());
-            }
-            always
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .insert(name.to_string());
-            if router.is_aborted() {
                 Err("aborted".to_string())
             } else {
-                Ok(())
+                Ok(ApprovalGrant::Always)
             }
         }
+    }
+}
+
+/// Interactive TTY approval hook. Session-wide `always` grants are committed only after the
+/// agent revalidates the prepared operation, and dropped on any `TARGET_CHANGED` invalidation.
+struct TtyPreviewApprover {
+    always: Arc<Mutex<HashSet<String>>>,
+    router: Arc<ApprovalRouter>,
+    color: bool,
+}
+
+impl PreviewApprover for TtyPreviewApprover {
+    fn approve(
+        &self,
+        call: &ToolCall,
+        _args: &serde_json::Value,
+        preview: Option<&ApprovalPreview>,
+        stale: bool,
+    ) -> Result<ApprovalGrant, String> {
+        prompt_tty_approval(call, preview, stale, &self.always, &self.router, self.color)
+    }
+
+    fn commit(&self, call: &ToolCall, grant: ApprovalGrant) {
+        if grant == ApprovalGrant::Always {
+            self.always
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(call.function.name.clone());
+        }
+    }
+
+    fn invalidate(&self, call: &ToolCall) {
+        self.always
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(call.function.name.as_str());
     }
 }
 
 /// Clean one-line approval prompt: `Allow <tool>: <detail>? [y/n/a]`.
 pub fn format_approval_prompt(tool: &str, detail: &str, alwaysable: bool, color: bool) -> String {
     let clean = |text: &str| {
-        sanitize_text(text)
+        let cleaned = sanitize_text(text)
             .split_whitespace()
             .collect::<Vec<_>>()
-            .join(" ")
+            .join(" ");
+        escape_terminal_controls_preserve_layout(&cleaned)
     };
     let tool = clean(tool);
     let detail = truncate_chars(&clean(detail), 60);
@@ -2341,6 +2388,7 @@ fn format_tool_activity(call: &ToolCall) -> String {
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
+    let arg = escape_terminal_controls_preserve_layout(&arg);
     let arg = truncate_chars(&arg, 80);
     if arg.is_empty() {
         verb.to_string()
@@ -3374,5 +3422,25 @@ mod tests {
         assert_eq!(label, "Running echo hi now next");
         assert!(!label.contains('\x1b'));
         assert!(!label.contains('\n'));
+    }
+
+    #[test]
+    fn preview_escape_preserves_layout_and_renders_controls_bidi_and_bom() {
+        let input = "line1\n\tindented\r\u{1b}[31m\u{0}\u{7}\u{85}\u{202e}rev\u{2066}iso\u{200f}rlm\u{061c}alm\u{feff}bom";
+        let escaped = escape_terminal_controls_preserve_layout(input);
+        assert_eq!(
+            escaped,
+            "line1\n\tindented\\r\\x1b[31m\\x00\\x07\\x85\\u{202e}rev\\u{2066}iso\\u{200f}rlm\\u{61c}alm\\u{feff}bom"
+        );
+        assert!(!escaped.contains('\u{1b}'));
+        assert!(!escaped.contains('\u{202e}'));
+        assert!(!escaped.contains('\u{feff}'));
+        for ch in [
+            '\u{061c}', '\u{200e}', '\u{200f}', '\u{202a}', '\u{202b}', '\u{202c}', '\u{202d}',
+            '\u{202e}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}', '\u{feff}',
+        ] {
+            let escaped = escape_terminal_controls_preserve_layout(&ch.to_string());
+            assert_eq!(escaped, format!("\\u{{{:x}}}", ch as u32));
+        }
     }
 }

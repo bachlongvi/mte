@@ -111,6 +111,12 @@ impl ProviderConfig {
         let Some(limit) = self.max_output_tokens else {
             return Ok(());
         };
+        if limit == 0 {
+            return Err(
+                "INVALID_OUTPUT_LIMIT: resolved output limit must be a positive integer"
+                    .to_string(),
+            );
+        }
         let mut conflicts: Vec<&str> = Vec::new();
         match self.protocol {
             Protocol::ChatCompletions => {
@@ -138,6 +144,19 @@ impl ProviderConfig {
                     });
                     if !sibling_only {
                         conflicts.push("generationConfig.maxOutputTokens");
+                    }
+                }
+                if let Some(value) = self.extra_body.get("generation_config") {
+                    let sibling_only = value.as_object().is_some_and(|object| {
+                        !object.contains_key("maxOutputTokens")
+                            && !object.contains_key("max_output_tokens")
+                    });
+                    if sibling_only {
+                        // `build_body` emits camelCase `generationConfig`; keeping both keys in one
+                        // JSON body duplicates the same Gemini config object on the wire.
+                        conflicts.push("generation_config");
+                    } else {
+                        conflicts.push("generation_config.maxOutputTokens");
                     }
                 }
             }

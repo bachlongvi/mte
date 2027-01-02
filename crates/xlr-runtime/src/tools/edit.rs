@@ -334,6 +334,24 @@ fn diff_ops<'a>(old_lines: &[&'a str], new_lines: &[&'a str]) -> Vec<DiffOp<'a>>
     ops
 }
 
+/// Appends one unified-diff line. Input lines come from `split_inclusive('\n')`, so CRLF
+/// carriage returns stay visible and a missing trailing newline is marked explicitly instead
+/// of being lost to line splitting.
+fn push_diff_line(body: &mut String, prefix: char, line: &str) {
+    body.push(prefix);
+    match line.strip_suffix('\n') {
+        Some(content) => {
+            body.push_str(content);
+            body.push('\n');
+        }
+        None => {
+            body.push_str(line);
+            body.push('\n');
+            body.push_str("\\ No newline at end of file\n");
+        }
+    }
+}
+
 fn unified_diff_with_limit(path: &str, old: &str, new: &str, limit: Option<usize>) -> String {
     if old == new {
         return String::new();
@@ -342,10 +360,12 @@ fn unified_diff_with_limit(path: &str, old: &str, new: &str, limit: Option<usize
         .chars()
         .map(|ch| if ch == '\n' || ch == '\r' { ' ' } else { ch })
         .collect();
-    let old_lines: Vec<&str> = old.lines().collect();
-    let new_lines: Vec<&str> = new.lines().collect();
+    // Keep every line's terminator so CRLF differences and trailing-newline presence are
+    // compared and rendered exactly.
+    let old_lines: Vec<&str> = old.split_inclusive('\n').collect();
+    let new_lines: Vec<&str> = new.split_inclusive('\n').collect();
     let ops = diff_ops(&old_lines, &new_lines);
-    let mut changed: Vec<usize> = ops
+    let changed: Vec<usize> = ops
         .iter()
         .enumerate()
         .filter_map(|(index, op)| match op {
@@ -353,15 +373,13 @@ fn unified_diff_with_limit(path: &str, old: &str, new: &str, limit: Option<usize
             _ => Some(index),
         })
         .collect();
-    if changed.is_empty() {
-        // Only a trailing-newline change was not visible to line splitting.
-        let _ = &changed;
+    let Some(&first_changed) = changed.first() else {
         return String::new();
-    }
+    };
     let context = 2usize;
     let mut hunks: Vec<(usize, usize)> = Vec::new();
-    let mut start = changed[0];
-    let mut end = changed[0];
+    let mut start = first_changed;
+    let mut end = first_changed;
     for &index in &changed[1..] {
         if index <= end + context * 2 + 1 {
             end = index;
@@ -372,8 +390,6 @@ fn unified_diff_with_limit(path: &str, old: &str, new: &str, limit: Option<usize
         }
     }
     hunks.push((start, end));
-    // Keep only the start positions; `changed` is only used above.
-    changed.clear();
 
     let mut out = format!("--- a/{display_path}\n+++ b/{display_path}\n");
     let mut old_line = 1usize;
@@ -403,21 +419,15 @@ fn unified_diff_with_limit(path: &str, old: &str, new: &str, limit: Option<usize
                 DiffOp::Same(line) => {
                     old_count += 1;
                     new_count += 1;
-                    body.push(' ');
-                    body.push_str(line);
-                    body.push('\n');
+                    push_diff_line(&mut body, ' ', line);
                 }
                 DiffOp::Del(line) => {
                     old_count += 1;
-                    body.push('-');
-                    body.push_str(line);
-                    body.push('\n');
+                    push_diff_line(&mut body, '-', line);
                 }
                 DiffOp::Add(line) => {
                     new_count += 1;
-                    body.push('+');
-                    body.push_str(line);
-                    body.push('\n');
+                    push_diff_line(&mut body, '+', line);
                 }
             }
         }
@@ -642,6 +652,98 @@ mod tests {
         assert_eq!(
             fs::read(cwd.join("file.txt")).unwrap(),
             b"\xef\xbb\xbfalpha\r\ngamma\r\n"
+        );
+    }
+
+    #[test]
+    fn preview_diff_distinguishes_crlf_and_lf_changes() {
+        let (_dir, cwd) = setup(b"hello\r\n");
+        let prepared = prepare_edit(
+            &cwd,
+            &[],
+            &json!({"path": "file.txt", "old_text": "hello\r\n", "new_text": "hello\n"}),
+        )
+        .unwrap();
+        assert!(
+            !prepared.preview_diff.is_empty(),
+            "{:?}",
+            prepared.preview_diff
+        );
+        assert!(
+            prepared.preview_diff.contains("-hello\r\n"),
+            "{:?}",
+            prepared.preview_diff
+        );
+        assert!(
+            prepared.preview_diff.contains("+hello\n"),
+            "{:?}",
+            prepared.preview_diff
+        );
+
+        let (_dir, cwd) = setup(b"hello\n");
+        let prepared = prepare_edit(
+            &cwd,
+            &[],
+            &json!({"path": "file.txt", "old_text": "hello\n", "new_text": "hello\r\n"}),
+        )
+        .unwrap();
+        assert!(
+            !prepared.preview_diff.is_empty(),
+            "{:?}",
+            prepared.preview_diff
+        );
+        assert!(
+            prepared.preview_diff.contains("-hello\n"),
+            "{:?}",
+            prepared.preview_diff
+        );
+        assert!(
+            prepared.preview_diff.contains("+hello\r\n"),
+            "{:?}",
+            prepared.preview_diff
+        );
+    }
+
+    #[test]
+    fn preview_diff_shows_trailing_newline_changes() {
+        let (_dir, cwd) = setup(b"hello");
+        let prepared = prepare_edit(
+            &cwd,
+            &[],
+            &json!({"path": "file.txt", "old_text": "hello", "new_text": "hello\n"}),
+        )
+        .unwrap();
+        assert!(
+            prepared
+                .preview_diff
+                .contains("-hello\n\\ No newline at end of file\n"),
+            "{:?}",
+            prepared.preview_diff
+        );
+        assert!(
+            prepared.preview_diff.contains("+hello\n"),
+            "{:?}",
+            prepared.preview_diff
+        );
+
+        let (_dir, cwd) = setup(b"hello\n");
+        let prepared = prepare_edit(
+            &cwd,
+            &[],
+            &json!({"path": "file.txt", "old_text": "hello\n", "new_text": "hello"}),
+        )
+        .unwrap();
+        assert!(
+            prepared.preview_diff.contains("-hello\n"),
+            "{:?}",
+            prepared.preview_diff
+        );
+        assert!(
+            prepared
+                .preview_diff
+                .contains("+hello\n\\ No newline at end of file\n"),
+            "{:?}",
+            prepared.preview_diff
         );
     }
 

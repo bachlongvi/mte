@@ -298,6 +298,41 @@ impl ToolRuntime {
         Ok(())
     }
 
+    /// Read-only eligibility check for preflight, preview preparation, and pre-approval
+    /// revalidation. It predicts whether `check_file_mutation_privacy_for_real` would allow the
+    /// mutation without tainting or freezing the session before approval completes.
+    fn check_file_mutation_privacy_readonly(&self, real: &Path) -> Result<(), String> {
+        if self.privacy.is_none() {
+            return Ok(());
+        }
+        let Some(state) = self.privacy_lock() else {
+            return Ok(());
+        };
+        if state.classify_path(real, Some(&self.cwd)) == DataClassification::Restricted {
+            if !state.grants().processing {
+                return Err(format!(
+                    "{}: local processing grant is required to modify a restricted path; run /privacy grant processing",
+                    PrivacyErrorCode::PrivacyProcessingDenied
+                ));
+            }
+            // A restricted mutation will taint the session at execution time; predict whether
+            // persistence would still be permitted then.
+            if state.is_persistence_frozen() || !state.grants().persistence {
+                return Err(format!(
+                    "{}: workspace writes are blocked while restricted data is tainted or persistence is frozen; run /privacy grant persistence",
+                    PrivacyErrorCode::PrivacyPersistenceDenied
+                ));
+            }
+        }
+        if !state.can_persist(PersistKind::WorkspaceWrite) {
+            return Err(format!(
+                "{}: workspace writes are blocked while restricted data is tainted or persistence is frozen; run /privacy grant persistence",
+                PrivacyErrorCode::PrivacyPersistenceDenied
+            ));
+        }
+        Ok(())
+    }
+
     fn check_file_mutation_privacy(&self, args: &Value) -> Result<(), String> {
         if self.privacy.is_none() {
             return Ok(());
@@ -320,7 +355,7 @@ impl ToolRuntime {
         let path = str_arg(args, "path")?;
         let real = real_target_in(&self.cwd, &path, &self.protected_paths)?;
         reject_special_file(&real, &path)?;
-        self.check_file_mutation_privacy_for_real(&real)
+        self.check_file_mutation_privacy_readonly(&real)
     }
 
     fn prepare_file_approval(
@@ -395,7 +430,7 @@ impl ToolRuntime {
             )
         })?;
         validate_target_state(&real, &mutation.display_path, &mutation.original)?;
-        self.check_file_mutation_privacy_for_real(&real)
+        self.check_file_mutation_privacy_readonly(&real)
     }
 }
 
@@ -502,6 +537,11 @@ impl ToolExecutor for ToolRuntime {
                 {
                     if cancel.is_cancelled() {
                         return ToolOutcome::error("Error: aborted");
+                    }
+                    if let Err(message) =
+                        self.check_file_mutation_privacy_for_real(&mutation.real_path)
+                    {
+                        return ToolOutcome::error(format!("Error: {message}"));
                     }
                     return match replace_file(&mutation.real_path, &mutation.new_bytes) {
                         Ok(_) => ToolOutcome::ok(mutation.result.clone()),
@@ -1149,6 +1189,99 @@ mod tests {
         );
         assert!(state2.lock().unwrap().is_tainted());
         assert!(!state2.lock().unwrap().is_persistence_frozen());
+    }
+
+    #[tokio::test]
+    async fn privacy_preflight_and_prepare_approval_do_not_mutate_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("work");
+        std::fs::create_dir_all(cwd.join("restricted")).unwrap();
+        std::fs::write(cwd.join("restricted/secret.txt"), "before").unwrap();
+        let (runtime, state) = privacy_runtime(&cwd, restricted_policy());
+
+        let edit_args =
+            json!({"path": "restricted/secret.txt", "old_text": "before", "new_text": "after"});
+        let edit_call = ToolCall::new("c_edit", "edit", edit_args.to_string());
+        let write_args = json!({"path": "restricted/new.txt", "content": "LEAKED"});
+        let write_call = ToolCall::new("c_write", "write", write_args.to_string());
+
+        // Processing alone cannot persist a restricted mutation: preflight and preview
+        // preparation deny without tainting or freezing the session.
+        state.lock().unwrap().grant_processing();
+        for (call, args) in [(&edit_call, &edit_args), (&write_call, &write_args)] {
+            let err = runtime.preflight(call, args).unwrap_err();
+            assert!(err.contains("PRIVACY_PERSISTENCE_DENIED"), "{err}");
+            assert!(!state.lock().unwrap().is_tainted());
+            assert!(!state.lock().unwrap().is_persistence_frozen());
+
+            let err = runtime.prepare_approval(call, args).unwrap_err();
+            assert!(err.contains("PRIVACY_PERSISTENCE_DENIED"), "{err}");
+            assert!(!state.lock().unwrap().is_tainted());
+            assert!(!state.lock().unwrap().is_persistence_frozen());
+        }
+
+        // With processing+persistence grants, preflight and preview preparation still must not
+        // taint or freeze before the user approves and execution begins.
+        state.lock().unwrap().grant_persistence();
+        for (call, args) in [(&edit_call, &edit_args), (&write_call, &write_args)] {
+            runtime.preflight(call, args).unwrap();
+            let prepared = runtime.prepare_approval(call, args).unwrap();
+            assert!(prepared.is_some());
+            assert!(!state.lock().unwrap().is_tainted());
+            assert!(!state.lock().unwrap().is_persistence_frozen());
+        }
+        assert_eq!(
+            std::fs::read_to_string(cwd.join("restricted/secret.txt")).unwrap(),
+            "before"
+        );
+        assert!(!cwd.join("restricted/new.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn privacy_execute_approved_restricted_mutation_taints_and_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("work");
+        std::fs::create_dir_all(cwd.join("restricted")).unwrap();
+        std::fs::write(cwd.join("restricted/secret.txt"), "before").unwrap();
+        let (runtime, state) = privacy_runtime(&cwd, restricted_policy());
+        state.lock().unwrap().grant_processing();
+        state.lock().unwrap().grant_persistence();
+        let cancel = CancellationToken::new();
+
+        let edit_args =
+            json!({"path": "restricted/secret.txt", "old_text": "before", "new_text": "after"});
+        let edit_call = ToolCall::new("c_edit", "edit", edit_args.to_string());
+        let prepared = runtime
+            .prepare_approval(&edit_call, &edit_args)
+            .unwrap()
+            .unwrap();
+        let outcome = runtime
+            .execute_approved(&edit_call, &edit_args, &cancel, Some(&prepared))
+            .await;
+        assert!(!outcome.is_error, "{}", outcome.result);
+        assert_eq!(
+            std::fs::read_to_string(cwd.join("restricted/secret.txt")).unwrap(),
+            "after"
+        );
+        assert!(state.lock().unwrap().is_tainted());
+        assert!(!state.lock().unwrap().is_persistence_frozen());
+
+        let write_args = json!({"path": "restricted/new.txt", "content": "created"});
+        let write_call = ToolCall::new("c_write", "write", write_args.to_string());
+        let prepared = runtime
+            .prepare_approval(&write_call, &write_args)
+            .unwrap()
+            .unwrap();
+        let outcome = runtime
+            .execute_approved(&write_call, &write_args, &cancel, Some(&prepared))
+            .await;
+        assert!(!outcome.is_error, "{}", outcome.result);
+        assert_eq!(
+            std::fs::read_to_string(cwd.join("restricted/new.txt")).unwrap(),
+            "created"
+        );
+        assert!(state.lock().unwrap().is_tainted());
+        assert!(!state.lock().unwrap().is_persistence_frozen());
     }
 
     #[tokio::test]

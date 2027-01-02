@@ -1,6 +1,6 @@
 # P0 fixes: session integrity, output limits, and tool approval
 
-**Status:** Proposed for review, not implemented. Baseline: `478165e`. Follow the [review workflow](review-workflow.md) and [architecture](architecture.md). Keep all five fixes on one branch, `fix/p0-fixes`, for one PR. Each numbered item remains independently testable. Start with 1 → 2, then 3 and 4 → 5. Keep one binary, the existing seven tools, and the existing session format.
+**Status:** Implemented on `fix/p0-fixes` (pending final merge gate and owner sign-off). Baseline: `478165e`. Follow the [review workflow](review-workflow.md) and [architecture](architecture.md). Keep all five fixes on one branch, `fix/p0-fixes`, for one PR. Each numbered item remains independently testable. Start with 1 → 2, then 3 and 4 → 5. Keep one binary, the existing seven tools, and the existing session format.
 
 ## 1. Resume safely after an interrupted JSONL append
 

@@ -23,7 +23,7 @@ This roadmap tracks the shipped Rust binary separately from library code. A feat
 
 Keep one native binary and seven built-in tools. Prioritize changes that make everyday edits safer or reduce waiting and token use.
 
-- [ ] **P0 — Review before approval.** Show the full shell command and preview `edit` and `write` diffs before applying changes. Ask again if the target changes after preview.
+- [x] **P0 — Review before approval.** Show the full shell command and preview `edit` and `write` diffs before applying changes. Ask again if the target changes after preview.
 - [ ] **P1 — Safe undo.** Revert the agent's latest file edits without overwriting subsequent user changes. Respect privacy rules for any stored content.
 - [ ] **P1 — Detect stalled turns.** Stop repeated calls that return the same error without progress. Cover legitimate retries in tests.
 - [ ] **P1 — Measure performance.** Track release size, startup time, peak memory, and read/search latency on a representative repository. Verify that independent reads can overlap without delaying cancellation.

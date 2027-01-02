@@ -4,8 +4,9 @@
 mod support;
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -260,6 +261,21 @@ fn tool_call(id: &str, name: &str, args: serde_json::Value) -> Vec<u8> {
 
 fn final_turn(text: &str) -> ResponseSpec {
     ResponseSpec::sse(vec![text_delta(text), finish_chunk("stop"), done_line()])
+}
+
+fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let mut entries: Vec<PathBuf> = fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    entries.sort();
+    for path in entries {
+        if path.is_dir() {
+            collect_files(&path, out);
+        } else if path.is_file() {
+            out.push(path);
+        }
+    }
 }
 
 #[test]
@@ -585,6 +601,313 @@ fn pty_restricted_and_plan_modes_show_no_preview_and_write_nothing() {
         fs::read_to_string(plan_sandbox.work.join("plan.txt")).unwrap(),
         "plan-old\n"
     );
+    pty.send(b"/exit\r");
+    pty.wait_exit();
+}
+
+#[test]
+fn pty_binary_overwrite_is_preview_unavailable_without_prompting() {
+    let server = FakeServer::start(|_req, index| match index {
+        0 => ResponseSpec::sse(vec![
+            tool_call(
+                "c_binary",
+                "write",
+                json!({"path": "binary.dat", "content": "replacement text"}),
+            ),
+            finish_chunk("tool_calls"),
+            done_line(),
+        ]),
+        _ => final_turn("binary done"),
+    });
+    let sandbox = Sandbox::new(&server.base_url());
+    let binary = vec![0xffu8, 0xfe, 0x00];
+    fs::write(sandbox.work.join("binary.dat"), &binary).unwrap();
+    let mut pty = Pty::spawn(&sandbox);
+
+    let start = pty.cursor;
+    pty.send(b"write binary\r");
+    pty.expect(b"PREVIEW_UNAVAILABLE");
+    pty.expect(b"binary done");
+    pty.expect(b"> ");
+    let output = pty.text_since(start);
+    assert!(!output.contains("Allow write:"), "{output}");
+    assert!(!output.contains("status:"), "{output}");
+    assert_eq!(
+        fs::read(sandbox.work.join("binary.dat")).unwrap(),
+        binary,
+        "denied binary overwrite must leave original bytes untouched"
+    );
+
+    pty.send(b"/exit\r");
+    pty.wait_exit();
+}
+
+#[test]
+fn pty_permission_change_invalidates_approval_and_denial_writes_nothing() {
+    let server = FakeServer::start(|_req, index| match index {
+        0 => ResponseSpec::sse(vec![
+            tool_call(
+                "c_perm",
+                "write",
+                json!({"path": "perm.txt", "content": "proposed\n"}),
+            ),
+            finish_chunk("tool_calls"),
+            done_line(),
+        ]),
+        _ => final_turn("perm done"),
+    });
+    let sandbox = Sandbox::new(&server.base_url());
+    let path = sandbox.work.join("perm.txt");
+    fs::write(&path, "original\n").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    let mut pty = Pty::spawn(&sandbox);
+
+    pty.send(b"write perm\r");
+    pty.expect(b"file: perm.txt");
+    pty.expect(b"-original");
+    pty.expect(b"+proposed");
+    pty.expect(b"[y/n/a]");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    pty.send(b"y");
+    pty.expect(b"TARGET_CHANGED");
+    let reprompt_start = pty.cursor;
+    pty.expect(b"[y/n/a]");
+    let reprompt = pty.text_since(reprompt_start);
+    assert!(reprompt.contains("file: perm.txt"), "{reprompt}");
+    assert!(reprompt.contains("-original"), "{reprompt}");
+    assert!(reprompt.contains("+proposed"), "{reprompt}");
+    pty.send(b"n");
+    pty.expect(b"perm done");
+    pty.expect(b"> ");
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        "original\n",
+        "denying the refreshed approval must write nothing"
+    );
+
+    pty.send(b"/exit\r");
+    pty.wait_exit();
+}
+
+#[test]
+fn pty_stale_always_approval_fails_target_changed_and_does_not_leak() {
+    let server = FakeServer::start(|_req, index| match index {
+        0 => ResponseSpec::sse(vec![
+            tool_call(
+                "c_stale",
+                "edit",
+                json!({"path": "stale.txt", "old_text": "alpha", "new_text": "beta"}),
+            ),
+            finish_chunk("tool_calls"),
+            done_line(),
+        ]),
+        1 => final_turn("stale done"),
+        2 => ResponseSpec::sse(vec![
+            tool_call(
+                "c_second",
+                "edit",
+                json!({"path": "second.txt", "old_text": "one", "new_text": "two"}),
+            ),
+            finish_chunk("tool_calls"),
+            done_line(),
+        ]),
+        _ => final_turn("second done"),
+    });
+    let sandbox = Sandbox::new(&server.base_url());
+    let stale_path = sandbox.work.join("stale.txt");
+    let second_path = sandbox.work.join("second.txt");
+    fs::write(&stale_path, "alpha\n").unwrap();
+    fs::write(&second_path, "one\n").unwrap();
+    let mut pty = Pty::spawn(&sandbox);
+
+    pty.send(b"edit stale\r");
+    pty.expect(b"file: stale.txt");
+    pty.expect(b"-alpha");
+    pty.expect(b"+beta");
+    pty.expect(b"[y/n/a]");
+    fs::write(&stale_path, "gamma\n").unwrap();
+    pty.send(b"a");
+    pty.expect(b"TARGET_CHANGED");
+    pty.expect(b"stale done");
+    pty.expect(b"> ");
+    assert_eq!(
+        fs::read_to_string(&stale_path).unwrap(),
+        "gamma\n",
+        "stale always-approved edit must write nothing"
+    );
+
+    // A stale `a` must not have leaked an always-approval for `edit`.
+    let second_start = pty.cursor;
+    pty.send(b"edit second\r");
+    pty.expect(b"file: second.txt");
+    pty.expect(b"-one");
+    pty.expect(b"+two");
+    pty.expect(b"[y/n/a]");
+    let second_output = pty.text_since(second_start);
+    assert!(
+        second_output.contains("Allow edit:"),
+        "edit must still prompt after stale always approval: {second_output}"
+    );
+    pty.send(b"y");
+    pty.expect(b"second done");
+    pty.expect(b"> ");
+    assert_eq!(fs::read_to_string(&second_path).unwrap(), "two\n");
+
+    pty.send(b"/exit\r");
+    pty.wait_exit();
+
+    // The settled tool error must preserve TARGET_CHANGED and mention the failed fresh preview.
+    assert!(
+        server.requests().iter().any(|record| {
+            let body = record.body.to_string();
+            body.contains("TARGET_CHANGED") && body.contains("PREVIEW_UNAVAILABLE")
+        }),
+        "settled tool result must include TARGET_CHANGED and PREVIEW_UNAVAILABLE"
+    );
+}
+
+#[test]
+fn pty_preview_contents_never_enter_provider_requests_or_session_jsonl() {
+    let marker = "OLD_DIFF_ONLY_MARKER_9f3a";
+    let server = FakeServer::start(|_req, index| match index {
+        0 => ResponseSpec::sse(vec![
+            tool_call(
+                "c_secret",
+                "write",
+                json!({"path": "secret-preview.txt", "content": "clean replacement\n"}),
+            ),
+            finish_chunk("tool_calls"),
+            done_line(),
+        ]),
+        _ => final_turn("preview save done"),
+    });
+    let sandbox = Sandbox::new(&server.base_url());
+    fs::write(
+        sandbox.work.join("secret-preview.txt"),
+        format!("{marker}\n"),
+    )
+    .unwrap();
+    let mut pty = Pty::spawn(&sandbox);
+
+    let preview_start = pty.cursor;
+    pty.send(b"write secret\r");
+    pty.expect(b"file: secret-preview.txt");
+    pty.expect(marker.as_bytes());
+    pty.expect(b"+clean replacement");
+    pty.expect(b"[y/n/a]");
+    let preview_output = pty.text_since(preview_start);
+    assert!(preview_output.contains(marker), "{preview_output}");
+    pty.send(b"y");
+    pty.expect(b"preview save done");
+    pty.expect(b"> ");
+    assert_eq!(
+        fs::read_to_string(sandbox.work.join("secret-preview.txt")).unwrap(),
+        "clean replacement\n"
+    );
+    pty.send(b"/exit\r");
+    pty.wait_exit();
+
+    let requests = server.requests();
+    assert!(requests.len() >= 2, "requests={}", requests.len());
+    assert!(
+        requests
+            .iter()
+            .skip(1)
+            .any(|record| record.body.to_string().contains("clean replacement")),
+        "expected a follow-up request after the tool result"
+    );
+    for record in &requests {
+        let body = record.body.to_string();
+        assert!(
+            !body.contains(marker),
+            "preview-only diff content leaked into provider request: {body}"
+        );
+        assert!(
+            !body.contains("file: secret-preview.txt"),
+            "rendered preview leaked into provider request: {body}"
+        );
+    }
+
+    let mut files = Vec::new();
+    collect_files(&sandbox.home, &mut files);
+    let mut jsonl_count = 0usize;
+    for path in &files {
+        if path.extension().and_then(|ext| ext.to_str()) != Some("jsonl") {
+            continue;
+        }
+        jsonl_count += 1;
+        let content = fs::read_to_string(path).unwrap();
+        assert!(
+            !content.contains(marker),
+            "preview-only diff content leaked into saved session {}: {content}",
+            path.display()
+        );
+        assert!(
+            !content.contains("file: secret-preview.txt"),
+            "rendered preview leaked into saved session {}: {content}",
+            path.display()
+        );
+    }
+    assert!(
+        jsonl_count > 0,
+        "expected saved session JSONL files under {}",
+        sandbox.home.display()
+    );
+}
+
+#[test]
+fn pty_bidi_override_and_bom_are_escaped_in_previews() {
+    let shell_command = "echo BEFORE \u{202e}REVERSED \u{feff}BOM";
+    let server = FakeServer::start(move |_req, index| match index {
+        0 => ResponseSpec::sse(vec![
+            tool_call("c_bidi_shell", "shell", json!({"command": shell_command})),
+            finish_chunk("tool_calls"),
+            done_line(),
+        ]),
+        1 => final_turn("bidi shell done"),
+        2 => ResponseSpec::sse(vec![
+            tool_call(
+                "c_bidi_write",
+                "write",
+                json!({"path": "bidi.txt", "content": "before \u{202e}dir \u{feff}bom\n"}),
+            ),
+            finish_chunk("tool_calls"),
+            done_line(),
+        ]),
+        _ => final_turn("bidi file done"),
+    });
+    let sandbox = Sandbox::new(&server.base_url());
+    let mut pty = Pty::spawn(&sandbox);
+
+    let shell_start = pty.cursor;
+    pty.send(b"run bidi\r");
+    pty.expect(b"command:");
+    pty.expect(b"Allow shell:");
+    pty.expect(b"[y/n/a]");
+    let shell_output = pty.text_since(shell_start);
+    assert!(shell_output.contains("\\u{202e}"), "{shell_output:?}");
+    assert!(shell_output.contains("\\u{feff}"), "{shell_output:?}");
+    assert!(!shell_output.contains('\u{202e}'), "{shell_output:?}");
+    assert!(!shell_output.contains('\u{feff}'), "{shell_output:?}");
+    pty.send(b"n");
+    pty.expect(b"bidi shell done");
+    pty.expect(b"> ");
+
+    let file_start = pty.cursor;
+    pty.send(b"write bidi\r");
+    pty.expect(b"file: bidi.txt");
+    pty.expect(b"Allow write:");
+    pty.expect(b"[y/n/a]");
+    let file_output = pty.text_since(file_start);
+    assert!(file_output.contains("\\u{202e}"), "{file_output:?}");
+    assert!(file_output.contains("\\u{feff}"), "{file_output:?}");
+    assert!(!file_output.contains('\u{202e}'), "{file_output:?}");
+    assert!(!file_output.contains('\u{feff}'), "{file_output:?}");
+    pty.send(b"n");
+    pty.expect(b"bidi file done");
+    pty.expect(b"> ");
+    assert!(!sandbox.work.join("bidi.txt").exists());
+
     pty.send(b"/exit\r");
     pty.wait_exit();
 }

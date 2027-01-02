@@ -145,6 +145,24 @@ fn conflicting_limit_extras_are_rejected_before_http() {
             json!({"maxOutputTokens": null}),
         ),
         (Protocol::Gemini, "generationConfig", Value::Null),
+        (
+            Protocol::Gemini,
+            "generation_config",
+            json!({"max_output_tokens": 2_048}),
+        ),
+        (
+            Protocol::Gemini,
+            "generation_config",
+            json!({"maxOutputTokens": 2_048}),
+        ),
+        (
+            Protocol::Gemini,
+            "generation_config",
+            json!({"max_output_tokens": null}),
+        ),
+        (Protocol::Gemini, "generation_config", Value::Null),
+        (Protocol::Gemini, "generation_config", json!("invalid")),
+        (Protocol::Gemini, "generation_config", json!([2_048])),
     ];
     for (protocol, key, value) in cases {
         let mut config = config(protocol, Some(1_024));
@@ -161,6 +179,59 @@ fn conflicting_limit_extras_are_rejected_before_http() {
         .extra_body
         .insert("generationConfig".into(), json!({"temperature": 0.2}));
     assert!(UnifiedProvider::new(gemini).is_ok());
+    // Snake-case generation_config duplicates generationConfig on the wire even with sibling keys.
+    let mut gemini = config(Protocol::Gemini, Some(1_024));
+    gemini
+        .extra_body
+        .insert("generation_config".into(), json!({"temperature": 0.2}));
+    let err = match UnifiedProvider::new(gemini) {
+        Ok(_) => panic!("snake-case generation_config should conflict"),
+        Err(err) => err.to_string(),
+    };
+    assert!(err.contains("OUTPUT_LIMIT_CONFLICT"), "{err}");
+}
+
+#[test]
+fn zero_resolved_output_limit_is_rejected() {
+    for protocol in [
+        Protocol::ChatCompletions,
+        Protocol::Anthropic,
+        Protocol::Responses,
+        Protocol::Gemini,
+    ] {
+        let config = config(protocol, Some(0));
+        let err = match UnifiedProvider::new(config) {
+            Ok(_) => panic!("{protocol:?} zero output limit should be rejected"),
+            Err(err) => err.to_string(),
+        };
+        assert!(err.contains("positive integer"), "{err}");
+    }
+}
+
+#[test]
+fn snake_case_generation_config_conflicts_make_zero_http_requests() {
+    let server = FakeServer::start(Box::new(|_, _| ResponseSpec::sse(Vec::new())));
+    let cases = [
+        json!({"max_output_tokens": 500}),
+        json!({"maxOutputTokens": 500}),
+        json!({"max_output_tokens": null}),
+        Value::Null,
+        json!("invalid"),
+    ];
+    for value in cases {
+        let mut cfg = ProviderConfig::new(server.base_url(), KEY, "test-model");
+        cfg.protocol = Protocol::Gemini;
+        cfg.max_output_tokens = Some(1_024);
+        cfg.max_retries = 0;
+        cfg.extra_body
+            .insert("generation_config".into(), value.clone());
+        let err = match UnifiedProvider::new(cfg) {
+            Ok(_) => panic!("generation_config {value} should conflict"),
+            Err(err) => err.to_string(),
+        };
+        assert!(err.contains("OUTPUT_LIMIT_CONFLICT"), "{err}");
+    }
+    assert!(server.requests().is_empty());
 }
 
 #[tokio::test]

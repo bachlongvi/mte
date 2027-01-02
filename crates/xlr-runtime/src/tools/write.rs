@@ -145,6 +145,93 @@ mod tests {
     }
 
     #[test]
+    fn preview_diff_distinguishes_crlf_lf_and_trailing_newlines() {
+        let (_dir, cwd) = setup();
+
+        fs::write(cwd.join("file.txt"), "hello\r\n").unwrap();
+        let crlf_to_lf = prepare_write(
+            &cwd,
+            &[],
+            &json!({"path": "file.txt", "content": "hello\n"}),
+        )
+        .unwrap();
+        assert!(
+            !crlf_to_lf.preview_diff.is_empty(),
+            "{:?}",
+            crlf_to_lf.preview_diff
+        );
+        assert!(
+            crlf_to_lf.preview_diff.contains("-hello\r\n"),
+            "{:?}",
+            crlf_to_lf.preview_diff
+        );
+        assert!(
+            crlf_to_lf.preview_diff.contains("+hello\n"),
+            "{:?}",
+            crlf_to_lf.preview_diff
+        );
+
+        fs::write(cwd.join("file.txt"), "hello\n").unwrap();
+        let lf_to_crlf = prepare_write(
+            &cwd,
+            &[],
+            &json!({"path": "file.txt", "content": "hello\r\n"}),
+        )
+        .unwrap();
+        assert!(
+            !lf_to_crlf.preview_diff.is_empty(),
+            "{:?}",
+            lf_to_crlf.preview_diff
+        );
+        assert!(
+            lf_to_crlf.preview_diff.contains("-hello\n"),
+            "{:?}",
+            lf_to_crlf.preview_diff
+        );
+        assert!(
+            lf_to_crlf.preview_diff.contains("+hello\r\n"),
+            "{:?}",
+            lf_to_crlf.preview_diff
+        );
+
+        fs::write(cwd.join("file.txt"), "hello").unwrap();
+        let add_newline = prepare_write(
+            &cwd,
+            &[],
+            &json!({"path": "file.txt", "content": "hello\n"}),
+        )
+        .unwrap();
+        assert!(
+            add_newline
+                .preview_diff
+                .contains("-hello\n\\ No newline at end of file\n"),
+            "{:?}",
+            add_newline.preview_diff
+        );
+        assert!(
+            add_newline.preview_diff.contains("+hello\n"),
+            "{:?}",
+            add_newline.preview_diff
+        );
+
+        fs::write(cwd.join("file.txt"), "hello\n").unwrap();
+        let remove_newline =
+            prepare_write(&cwd, &[], &json!({"path": "file.txt", "content": "hello"})).unwrap();
+        assert!(
+            remove_newline.preview_diff.contains("-hello\n"),
+            "{:?}",
+            remove_newline.preview_diff
+        );
+        assert!(
+            remove_newline
+                .preview_diff
+                .contains("+hello\n\\ No newline at end of file\n"),
+            "{:?}",
+            remove_newline.preview_diff
+        );
+    }
+
+    #[test]
     fn rejects_protected_and_escaping_paths() {
         let (_dir, cwd) = setup();
         for name in [".env", ".env.local", "providers.json", "trusted.json"] {
