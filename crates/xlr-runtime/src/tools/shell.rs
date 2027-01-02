@@ -274,6 +274,8 @@ pub async fn run_shell_streaming<F: FnMut(&str)>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    use crate::mcp::process_is_alive;
     #[cfg(unix)]
     use crate::process::process_is_alive;
 
@@ -308,7 +310,6 @@ mod tests {
         assert!(outcome.result.ends_with("exit code: 4"));
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn empty_command_and_bad_timeout_are_errors() {
         let dir = tempfile::tempdir().unwrap();
@@ -509,6 +510,204 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(dir.path().join("hi.txt")).unwrap(),
             "hi"
+        );
+    }
+
+    #[cfg(windows)]
+    fn windows_grandchild_command(pid_file: &std::path::Path) -> String {
+        format!(
+            "$psi = New-Object System.Diagnostics.ProcessStartInfo; \
+             $psi.FileName = 'powershell.exe'; \
+             $psi.Arguments = '-NoProfile -NonInteractive -Command \"Start-Sleep -Seconds 30\"'; \
+             $psi.UseShellExecute = $false; \
+             $psi.CreateNoWindow = $true; \
+             $p = [System.Diagnostics.Process]::Start($psi); \
+             [IO.File]::WriteAllText('{}', [string]$p.Id); \
+             $p.WaitForExit()",
+            pid_file.display()
+        )
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_runs_command_and_reports_exit_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let outcome = run_shell(
+            dir.path(),
+            None,
+            &json!({"command": "Write-Output hello; [Console]::Error.WriteLine('err'); exit 4"}),
+            &cancel(),
+            MAX_OUTPUT_BYTES,
+        )
+        .await;
+        assert!(!outcome.is_error, "{}", outcome.result);
+        assert!(outcome.result.starts_with("hello"), "{}", outcome.result);
+        assert!(outcome.result.contains("err"), "{}", outcome.result);
+        assert!(
+            outcome.result.ends_with("exit code: 4"),
+            "{}",
+            outcome.result
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_timeout_kills_grandchild_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("grandchild.pid");
+        let command = windows_grandchild_command(&pid_file);
+        let outcome = run_shell(
+            dir.path(),
+            None,
+            &json!({"command": command, "timeout": 8.0}),
+            &cancel(),
+            MAX_OUTPUT_BYTES,
+        )
+        .await;
+        assert!(outcome.is_error);
+        assert!(outcome.result.contains("timed out"), "{}", outcome.result);
+        assert!(outcome.result.len() <= MAX_RESULT + 64);
+        let pid: u32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let mut alive = process_is_alive(pid);
+        for _ in 0..160 {
+            if !alive {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            alive = process_is_alive(pid);
+        }
+        assert!(!alive, "grandchild {pid} survived shell timeout");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_cancellation_kills_grandchild_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("grandchild.pid");
+        let command = windows_grandchild_command(&pid_file);
+        let token = CancellationToken::new();
+        let token_clone = token.clone();
+        let cwd = dir.path().to_path_buf();
+        let handle = tokio::spawn(async move {
+            run_shell(
+                &cwd,
+                None,
+                &json!({"command": command, "timeout": 30}),
+                &token,
+                MAX_OUTPUT_BYTES,
+            )
+            .await
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let pid = loop {
+            if let Ok(text) = std::fs::read_to_string(&pid_file)
+                && let Ok(pid) = text.trim().parse::<u32>()
+            {
+                break pid;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "grandchild pid file was not written"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        token_clone.cancel();
+        let outcome = handle.await.unwrap();
+        assert!(outcome.is_error);
+        assert!(outcome.result.contains("aborted"), "{}", outcome.result);
+        let mut alive = process_is_alive(pid);
+        for _ in 0..160 {
+            if !alive {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            alive = process_is_alive(pid);
+        }
+        assert!(!alive, "grandchild {pid} survived shell cancellation");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_long_output_is_tail_biased_and_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let outcome = run_shell(
+            dir.path(),
+            None,
+            &json!({"command": "for ($i = 0; $i -lt 5000; $i++) { [Console]::WriteLine(\"line-$i-abcdefghijklmnopqrstuvwxyz\") }"}),
+            &cancel(),
+            MAX_OUTPUT_BYTES,
+        )
+        .await;
+        assert!(!outcome.is_error, "{}", outcome.result);
+        assert!(
+            outcome.result.chars().count() <= MAX_RESULT,
+            "len {}",
+            outcome.result.chars().count()
+        );
+        assert!(
+            outcome.result.contains("output truncated"),
+            "{}",
+            outcome.result
+        );
+        assert!(outcome.result.contains("line-0-"), "{}", outcome.result);
+        assert!(outcome.result.contains("line-4999-"), "{}", outcome.result);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_output_limit_stops_flood_and_reports_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let outcome = run_shell(
+            dir.path(),
+            None,
+            &json!({"command": "for ($i = 0; $i -lt 5000; $i++) { [Console]::WriteLine('1234567890') }"}),
+            &cancel(),
+            1000,
+        )
+        .await;
+        assert!(outcome.is_error);
+        assert!(
+            outcome.result.contains("output limit reached"),
+            "{}",
+            outcome.result
+        );
+        assert!(outcome.result.chars().count() <= MAX_RESULT);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_child_env_hides_provider_key() {
+        let dir = tempfile::tempdir().unwrap();
+        // SAFETY: test setup uses a process-global env var; restored before assertions.
+        unsafe {
+            std::env::set_var("OPENAI_API_KEY", "sk-shell-secret-value-123456");
+        }
+        let outcome = run_shell(
+            dir.path(),
+            Some("sk-shell-secret-value-123456"),
+            &json!({"command": "Get-ChildItem Env: | ForEach-Object { \"$($_.Name)=$($_.Value)\" }"}),
+            &cancel(),
+            MAX_OUTPUT_BYTES,
+        )
+        .await;
+        // SAFETY: restore the process environment before asserting.
+        unsafe {
+            std::env::remove_var("OPENAI_API_KEY");
+        }
+        assert!(!outcome.is_error, "{}", outcome.result);
+        assert!(
+            !outcome.result.contains("sk-shell-secret-value-123456"),
+            "{}",
+            outcome.result
+        );
+        assert!(
+            !outcome.result.contains("OPENAI_API_KEY="),
+            "{}",
+            outcome.result
         );
     }
 }

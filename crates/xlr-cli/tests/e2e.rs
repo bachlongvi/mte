@@ -510,18 +510,26 @@ fn wait_dead(pid: u32) -> bool {
     false
 }
 
-#[cfg(unix)]
+fn shell_grandchild_command() -> String {
+    #[cfg(windows)]
+    {
+        "$psi = New-Object System.Diagnostics.ProcessStartInfo; $psi.FileName = 'powershell.exe'; $psi.Arguments = '-NoProfile -NonInteractive -Command \"Start-Sleep -Seconds 30\"'; $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true; $p = [System.Diagnostics.Process]::Start($psi); [IO.File]::WriteAllText('grandchild.pid', [string]$p.Id); $p.WaitForExit()".to_string()
+    }
+    #[cfg(not(windows))]
+    {
+        "sleep 30 & echo $! > grandchild.pid; wait".to_string()
+    }
+}
+
 #[test]
 fn shell_timeout_kills_grandchild_tree_end_to_end() {
     let server = FakeServer::start(|_req, index| {
         if index == 0 {
+            let timeout = if cfg!(windows) { 8.0 } else { 0.3 };
+            let args =
+                json!({"command": shell_grandchild_command(), "timeout": timeout}).to_string();
             ResponseSpec::sse(vec![
-                tool_call_chunk(
-                    "call_shell",
-                    "shell",
-                    r#"{"command":"sleep 30 & echo $! > grandchild.pid; wait","timeout":0.3}"#,
-                    0,
-                ),
+                tool_call_chunk("call_shell", "shell", &args, 0),
                 finish_chunk("tool_calls"),
                 done_line(),
             ])
@@ -567,7 +575,7 @@ fn shell_timeout_kills_grandchild_tree_end_to_end() {
         .parse()
         .unwrap();
     assert!(
-        wait_dead(pid),
+        wait_pid_dead(pid),
         "grandchild {pid} leaked after shell timeout"
     );
 }
@@ -918,13 +926,17 @@ fn cwd_flag_and_print_alias_use_target_working_directory() {
     assert_eq!(result_event(&events)["text"], "cwd ok");
 }
 
-#[cfg(unix)]
 #[test]
 fn shell_env_hides_provider_secrets_end_to_end() {
-    let server = FakeServer::start(|_req, index| {
+    #[cfg(windows)]
+    let command = r#"Get-ChildItem Env: | ForEach-Object { "$($_.Name)=$($_.Value)" }"#;
+    #[cfg(not(windows))]
+    let command = "env";
+    let args = json!({"command": command}).to_string();
+    let server = FakeServer::start(move |_req, index| {
         if index == 0 {
             ResponseSpec::sse(vec![
-                tool_call_chunk("call_env", "shell", r#"{"command":"env"}"#, 0),
+                tool_call_chunk("call_env", "shell", &args, 0),
                 finish_chunk("tool_calls"),
                 done_line(),
             ])
@@ -1637,6 +1649,18 @@ fn apply_invalid_privacy_policy(sandbox: &Sandbox, case: &str) {
             fs::remove_dir_all(&global_dir).unwrap();
             std::os::unix::fs::symlink(&real_dir, &global_dir).unwrap();
         }
+        #[cfg(windows)]
+        "global-junction-dir" => {
+            let real_dir = sandbox._dir.path().join("real-xlr");
+            fs::create_dir_all(&real_dir).unwrap();
+            fs::write(
+                real_dir.join("privacy.json"),
+                r#"{"version": 1, "privacyMode": false}"#,
+            )
+            .unwrap();
+            fs::remove_dir_all(&global_dir).unwrap();
+            support::junction(&global_dir, &real_dir);
+        }
         other => panic!("unknown invalid policy case: {other}"),
     }
 }
@@ -1656,6 +1680,10 @@ fn invalid_privacy_policy_cases() -> Vec<&'static str> {
     {
         cases.push("global-symlink-file");
         cases.push("global-symlink-dir");
+    }
+    #[cfg(windows)]
+    {
+        cases.push("global-junction-dir");
     }
     cases
 }
@@ -2030,6 +2058,64 @@ fn l1_privacy_symlink_to_restricted_file_is_denied() {
     let read = &results["call_read"];
     assert!(read.contains("PRIVACY_PROCESSING_DENIED"), "{read}");
     assert!(!read.contains("SYMLINK_SECRET_BODY"), "{read}");
+}
+
+#[cfg(windows)]
+#[test]
+fn l1_privacy_junction_to_restricted_file_is_denied() {
+    let server = FakeServer::start(|_req, index| {
+        if index == 0 {
+            ResponseSpec::sse(vec![
+                tool_call_chunk("call_read", "read", r#"{"path":"linkdir/secret.csv"}"#, 0),
+                finish_chunk("tool_calls"),
+                done_line(),
+            ])
+        } else {
+            ResponseSpec::sse(vec![
+                text_delta("checked"),
+                finish_chunk("stop"),
+                done_line(),
+            ])
+        }
+    });
+    let sandbox = Sandbox::new(&server.base_url(), &[]);
+    write_project_privacy_policy(
+        &sandbox,
+        r#"{"version":1,"restrictedPaths":["restricted","restricted/**"]}"#,
+    );
+    fs::create_dir_all(sandbox.work.join("restricted")).unwrap();
+    fs::write(
+        sandbox.work.join("restricted/secret.csv"),
+        "JUNCTION_SECRET_BODY\n",
+    )
+    .unwrap();
+    support::junction(
+        &sandbox.work.join("linkdir"),
+        &sandbox.work.join("restricted"),
+    );
+    let output = run_cli(
+        &sandbox,
+        &[
+            "--config",
+            sandbox.config_str(),
+            "-p",
+            "--json",
+            "read link",
+        ],
+        None,
+    );
+    assert!(
+        output.status.success(),
+        "exit={:?} stderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    let results = tool_results_by_id(&requests[1]);
+    let read = &results["call_read"];
+    assert!(read.contains("PRIVACY_PROCESSING_DENIED"), "{read}");
+    assert!(!read.contains("JUNCTION_SECRET_BODY"), "{read}");
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

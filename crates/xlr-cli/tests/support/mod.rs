@@ -470,6 +470,35 @@ pub fn write_json_file(path: &Path, value: &Value) {
     fs::write(path, serde_json::to_string_pretty(value).unwrap()).unwrap();
 }
 
+/// Create an unprivileged NTFS directory junction (`cmd /C mklink /J`) for Windows tests.
+#[cfg(windows)]
+pub fn junction(link: &Path, target: &Path) {
+    assert!(
+        !link.exists(),
+        "junction link already exists: {}",
+        link.display()
+    );
+    let output = Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(link)
+        .arg(target)
+        .output()
+        .expect("failed to run cmd /C mklink /J");
+    assert!(
+        output.status.success(),
+        "mklink /J {} -> {} failed: {}{}",
+        link.display(),
+        target.display(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        link.exists(),
+        "junction was not created: {}",
+        link.display()
+    );
+}
+
 pub fn pid_alive(pid: u32) -> bool {
     xlr_runtime::process_is_alive(pid)
 }
