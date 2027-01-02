@@ -1,0 +1,111 @@
+{
+  "schema_version": 1,
+  "environment": {
+    "os": "linux",
+    "arch": "x86_64",
+    "cpu_cores": 16,
+    "rust_version": "rustc 1.100.1 (20ddd0171 2026-11-25) (Arch Linux rust 1:1.100.1-1)",
+    "target_triple": "x86_64-unknown-linux-gnu",
+    "build_profile": "release",
+    "git_sha": "51668324f3c25429c79fe7360c88dd088c0aab54"
+  },
+  "fixture": {
+    "file_count": 200,
+    "rust_files": 120,
+    "markdown_files": 50,
+    "toml_files": 30,
+    "total_bytes": 743343,
+    "manifest_digest": "35cf51c1ba337ea7",
+    "needle": "XLR_BENCH_NEEDLE_7F3A",
+    "needle_files": 22,
+    "read_target": "crates/pkg_00/src/mod_00/part_060.rs",
+    "read_target_bytes": 5888,
+    "glob_pattern": "**/*.rs",
+    "glob_expected_matches": 120
+  },
+  "release_binary_bytes": 7890344,
+  "wire_payload_bytes": {
+    "total": 19004,
+    "system_prompt": 1891,
+    "tool_schemas": 4025,
+    "history": 478,
+    "tool_results": 12007
+  },
+  "startup_cold_ms": 1.76,
+  "startup_warm_median_ms": 1.172,
+  "startup_warm_p95_ms": 1.741,
+  "startup_warm_samples": 7,
+  "startup": {
+    "version": {
+      "warm_sample_count": 7,
+      "cold_ms": 1.76,
+      "warm_median_ms": 1.172,
+      "warm_p95_ms": 1.741,
+      "warm_samples_ms": [
+        1.534,
+        0.947,
+        0.999,
+        1.741,
+        1.172,
+        1.209,
+        1.035
+      ]
+    },
+    "one_shot_turn": {
+      "warm_sample_count": 7,
+      "cold_ms": 17.618,
+      "warm_median_ms": 16.912,
+      "warm_p95_ms": 19.049,
+      "warm_samples_ms": [
+        16.575,
+        16.721,
+        19.049,
+        16.635,
+        16.912,
+        17.019,
+        19.035
+      ]
+    }
+  },
+  "peak_rss_kib": 9128,
+  "peak_rss_method": "wait4(2)/getrusage rusage.ru_maxrss for the cold one-shot `xlr -p --json` turn (Linux KiB; macOS bytes normalized to KiB)",
+  "tool_latency_ms": {
+    "read": 0.018,
+    "search": 2.013,
+    "glob": 1.268
+  },
+  "tool_latency_samples": 5,
+  "parallel_reads": {
+    "batch_size": 4,
+    "max_concurrent": 4,
+    "batch_elapsed_ms": 31.142,
+    "overlap_passed": true,
+    "results_ok": true,
+    "cancelled": true,
+    "aborted_results": 4,
+    "cancel_latency_ms": 0.041,
+    "cancellation_passed": true
+  },
+  "fake_provider_turn": {
+    "requests": 2,
+    "total_ms": 16.912
+  },
+  "estimated_tokens": {
+    "system_prompt": 477,
+    "tool_schemas": 911,
+    "history": 71,
+    "tool_results": 3023,
+    "total": 4482
+  },
+  "estimated_tokens_method": "xlr_core::compact deterministic heuristic (ceil(UTF-8 bytes / 4) plus per-message overhead)",
+  "run_commands": [
+    "cargo build --locked --release",
+    "cargo run --locked --release --example bench_baseline -- --binary target/release/xlr --json-out docs/evidence/bench-baseline.json --md-out docs/evidence/bench-baseline.md"
+  ],
+  "notes": [
+    "Timing and RSS values are only comparable across equivalent hardware and OS environments; the cold sample is the first invocation in this harness run and OS page-cache state is not controlled.",
+    "wire_payload_bytes are exact UTF-8 byte counts from the HTTP request JSON body captured by the local loopback fake provider; total is the full request body length and includes the JSON envelope.",
+    "estimated_tokens are deterministic estimates from xlr_core::compact (ceil(UTF-8 bytes / 4) plus per-message overhead), not measured tokenizer counts.",
+    "No live provider APIs were called; environment metadata records only OS, architecture, CPU core count, Rust version, target triple, build profile, and git SHA. No usernames, hostnames, home paths, temporary paths, or secrets are recorded."
+  ]
+}
