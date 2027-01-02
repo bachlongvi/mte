@@ -4,14 +4,13 @@
 //! multi-edit `{ path, edits: [{ old_text, new_text }] }` form. Multi-edits are evaluated against
 //! the original file text, must each match uniquely and non-overlap, and commit atomically.
 
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 use xlr_core::ToolSchema;
 
-use crate::guard::{real_target_in, reject_special_file, replace_file};
-use crate::tools::{opt_bool_arg, str_arg};
+use crate::guard::{capture_target_state, real_target_in, replace_file, validate_target_state};
+use crate::tools::{PreparedFileMutation, opt_bool_arg, str_arg};
 
 const MAX_DIFF_CHARS: usize = 4_000;
 
@@ -61,6 +60,10 @@ fn validate_pair(old_text: &str, new_text: &str) -> Result<(), String> {
         return Err("old_text and new_text are identical; nothing to change".to_string());
     }
     Ok(())
+}
+
+pub(crate) fn validate_args(args: &Value) -> Result<(), String> {
+    parse_request(args).map(|_| ())
 }
 
 fn parse_request(args: &Value) -> Result<(String, EditRequest), String> {
@@ -331,7 +334,7 @@ fn diff_ops<'a>(old_lines: &[&'a str], new_lines: &[&'a str]) -> Vec<DiffOp<'a>>
     ops
 }
 
-fn unified_diff(path: &str, old: &str, new: &str) -> String {
+fn unified_diff_with_limit(path: &str, old: &str, new: &str, limit: Option<usize>) -> String {
     if old == new {
         return String::new();
     }
@@ -422,8 +425,10 @@ fn unified_diff(path: &str, old: &str, new: &str) -> String {
             "@@ -{old_start},{old_count} +{new_start},{new_count} @@\n"
         ));
         out.push_str(&body);
-        if out.chars().count() > MAX_DIFF_CHARS {
-            out = out.chars().take(MAX_DIFF_CHARS).collect();
+        if let Some(limit) = limit
+            && out.chars().count() > limit
+        {
+            out = out.chars().take(limit).collect();
             out.push_str("\n[diff truncated]\n");
             break;
         }
@@ -442,43 +447,65 @@ fn unified_diff(path: &str, old: &str, new: &str) -> String {
     out
 }
 
-pub fn run_edit(cwd: &Path, protected_paths: &[PathBuf], args: &Value) -> Result<String, String> {
+pub(crate) fn unified_diff_unbounded(path: &str, old: &str, new: &str) -> String {
+    unified_diff_with_limit(path, old, new, None)
+}
+
+pub(crate) fn prepare_edit(
+    cwd: &Path,
+    protected_paths: &[PathBuf],
+    args: &Value,
+) -> Result<PreparedFileMutation, String> {
     let (path, request) = parse_request(args)?;
     let real = real_target_in(cwd, &path, protected_paths)?;
-    reject_special_file(&real, &path)?;
-    let metadata = fs::metadata(&real).map_err(|err| {
-        if err.kind() == std::io::ErrorKind::NotFound {
-            format!("file not found: {path}")
-        } else {
-            format!("cannot read {path}: {err}")
-        }
-    })?;
-    if !metadata.is_file() {
-        return Err(format!("not a file: {path}"));
-    }
-    let bytes = fs::read(&real).map_err(|err| format!("cannot read {path}: {err}"))?;
+    let (bytes, original) = capture_target_state(&real, &path)?;
+    let Some(bytes) = bytes else {
+        return Err(format!("file not found: {path}"));
+    };
     let text = String::from_utf8(bytes).map_err(|_| format!("not a UTF-8 text file: {path}"))?;
     let (new_text, count) = build_plan(&path, &text, &request)?;
-    // Revalidate the judged real target right before the atomic replace: a swapped link or
-    // directory in between must not redirect the write.
-    let rechecked = real_target_in(cwd, &path, protected_paths)?;
-    if rechecked != real {
-        return Err(format!(
-            "{path}: the target changed during the edit; nothing was written"
-        ));
-    }
-    replace_file(&real, new_text.as_bytes())?;
     let summary = if count > 1 {
         format!("edited {path} ({count} replacements)")
     } else {
         format!("edited {path}")
     };
-    let diff = unified_diff(&path, &text, &new_text);
-    if diff.is_empty() {
-        Ok(summary)
+    let diff = unified_diff_with_limit(&path, &text, &new_text, Some(MAX_DIFF_CHARS));
+    let result = if diff.is_empty() {
+        summary
     } else {
-        Ok(format!("{summary}\n{diff}"))
+        format!("{summary}\n{diff}")
+    };
+    let preview_diff = unified_diff_unbounded(&path, &text, &new_text);
+    Ok(PreparedFileMutation {
+        tool: "edit",
+        display_path: path,
+        real_path: real,
+        original,
+        new_bytes: new_text.into_bytes(),
+        action: "overwrite",
+        preview_diff,
+        result,
+    })
+}
+
+pub fn run_edit(cwd: &Path, protected_paths: &[PathBuf], args: &Value) -> Result<String, String> {
+    let prepared = prepare_edit(cwd, protected_paths, args)?;
+    // Revalidate the judged real target right before the atomic replace: a swapped link or
+    // directory in between must not redirect the write.
+    let rechecked = real_target_in(cwd, &prepared.display_path, protected_paths)?;
+    if rechecked != prepared.real_path {
+        return Err(format!(
+            "{}: the target changed during the edit; nothing was written",
+            prepared.display_path
+        ));
     }
+    validate_target_state(
+        &prepared.real_path,
+        &prepared.display_path,
+        &prepared.original,
+    )?;
+    replace_file(&prepared.real_path, &prepared.new_bytes)?;
+    Ok(prepared.result)
 }
 
 #[cfg(test)]

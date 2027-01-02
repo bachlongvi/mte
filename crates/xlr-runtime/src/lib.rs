@@ -27,8 +27,9 @@ pub use config::{
     xlr_config_dir,
 };
 pub use guard::{
-    canonical_path, child_env, is_inside, is_protected_basename, is_protected_path, real_target_in,
-    real_target_in_with_opts, reject_special_file, replace_file, resolve_in,
+    TargetState, canonical_path, capture_target_state, child_env, is_inside, is_protected_basename,
+    is_protected_path, real_target_in, real_target_in_with_opts, reject_special_file, replace_file,
+    resolve_in, validate_target_state,
 };
 pub use mcp::{
     BUILTIN_TOOL_NAMES, DEFAULT_MCP_REQUEST_TIMEOUT_MS, LoadedMcpConfig, MAX_MCP_INDEX_BYTES,

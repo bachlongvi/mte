@@ -1,5 +1,6 @@
 //! Turn loop, exact tool-call/tool-result invariant, and the Issue #121 truncation contract.
 
+use std::any::Any;
 use std::future::Future;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
@@ -107,6 +108,38 @@ pub trait ChatProvider {
 /// `Error: denied: <reason>`.
 pub type ApproveFn = Arc<dyn Fn(&ToolCall, &Value) -> Result<(), String> + Send + Sync>;
 
+/// Structured file preview attached to a TTY approval. The CLI owns its rendering.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApprovalPreview {
+    pub target: String,
+    /// `create` or `overwrite`.
+    pub action: String,
+    /// Full unified diff against the exact proposed bytes (never truncated).
+    pub diff: String,
+}
+
+/// Preview prepared by the executor and bound to the reviewed target/contents.
+pub struct PreparedApproval {
+    pub preview: ApprovalPreview,
+    /// Runtime-owned binding token validated before applying the approved mutation.
+    pub binding: Option<Arc<dyn Any + Send + Sync>>,
+}
+
+impl std::fmt::Debug for PreparedApproval {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreparedApproval")
+            .field("preview", &self.preview)
+            .field("has_binding", &self.binding.is_some())
+            .finish()
+    }
+}
+
+/// Preview-aware approval callback. `stale` is true when a previous approval was invalidated
+/// because the target changed and a fresh preview/decision is required.
+pub type ApprovePreviewFn = Arc<
+    dyn Fn(&ToolCall, &Value, Option<&ApprovalPreview>, bool) -> Result<(), String> + Send + Sync,
+>;
+
 const MAX_PARALLEL_READS: usize = 4;
 
 /// Tool executor. The agent owns ordering, argument parsing and result settlement.
@@ -147,6 +180,38 @@ pub trait ToolExecutor {
     /// running the tool.
     fn preflight(&self, _call: &ToolCall, _args: &Value) -> Result<(), String> {
         Ok(())
+    }
+
+    /// Optional preview preparation for preview-aware TTY approvals. Runs after preflight and
+    /// plan-mode checks, before any approval prompt or execution.
+    fn prepare_approval(
+        &self,
+        _call: &ToolCall,
+        _args: &Value,
+    ) -> Result<Option<PreparedApproval>, String> {
+        Ok(None)
+    }
+
+    /// Revalidate a prepared approval immediately before applying it. Returns a `TARGET_CHANGED`
+    /// error when the target/contents/permissions changed since preparation.
+    fn validate_prepared(
+        &self,
+        _call: &ToolCall,
+        _args: &Value,
+        _prepared: Option<&PreparedApproval>,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Execute a call with an approved binding, revalidating the reviewed target before applying.
+    fn execute_approved<'a>(
+        &'a self,
+        call: &'a ToolCall,
+        args: &'a Value,
+        cancel: &'a CancellationToken,
+        _prepared: Option<&'a PreparedApproval>,
+    ) -> Pin<Box<dyn Future<Output = ToolOutcome> + 'a>> {
+        self.execute(call, args, cancel)
     }
 }
 
@@ -190,6 +255,7 @@ pub struct Agent {
     messages: Vec<Message>,
     plan_mode: bool,
     approve: Option<ApproveFn>,
+    approve_preview: Option<ApprovePreviewFn>,
     context_budget: Option<ContextBudget>,
 }
 
@@ -205,6 +271,7 @@ impl Agent {
             messages: Vec::new(),
             plan_mode: false,
             approve: None,
+            approve_preview: None,
             context_budget,
         }
     }
@@ -250,6 +317,16 @@ impl Agent {
 
     pub fn set_approval(&mut self, approve: Option<ApproveFn>) {
         self.approve = approve;
+    }
+
+    /// Install a preview-aware approval callback for mutating tools (TTY approvals).
+    pub fn with_preview_approval(mut self, approve: ApprovePreviewFn) -> Self {
+        self.approve_preview = Some(approve);
+        self
+    }
+
+    pub fn set_preview_approval(&mut self, approve: Option<ApprovePreviewFn>) {
+        self.approve_preview = approve;
     }
 
     /// Convenience constructor for both policy knobs at once (defaults: off / auto-approve).
@@ -708,18 +785,63 @@ impl Agent {
                     call_index += 1;
                     continue;
                 }
-                if tools.is_mutating(name)
-                    && let Some(approve) = &self.approve
-                    && let Err(reason) = check_approval(approve, call, &args)
-                {
-                    let message = if reason.starts_with("denied") {
-                        reason
-                    } else {
-                        format!("denied: {reason}")
-                    };
-                    settle_error(emit, &mut self.messages, call, message);
-                    call_index += 1;
-                    continue;
+                let mut approved_prepared: Option<PreparedApproval> = None;
+                if tools.is_mutating(name) {
+                    if let Some(approve) = &self.approve_preview {
+                        let mut stale = false;
+                        let mut approved = false;
+                        loop {
+                            let prepared = match tools.prepare_approval(call, &args) {
+                                Ok(prepared) => prepared,
+                                Err(message) => {
+                                    settle_error(emit, &mut self.messages, call, message);
+                                    break;
+                                }
+                            };
+                            let preview = prepared.as_ref().map(|value| &value.preview);
+                            if let Err(reason) =
+                                check_preview_approval(approve, call, &args, preview, stale)
+                            {
+                                let message = if reason.starts_with("denied") {
+                                    reason
+                                } else {
+                                    format!("denied: {reason}")
+                                };
+                                settle_error(emit, &mut self.messages, call, message);
+                                break;
+                            }
+                            match tools.validate_prepared(call, &args, prepared.as_ref()) {
+                                Ok(()) => {
+                                    approved_prepared = prepared;
+                                    approved = true;
+                                    break;
+                                }
+                                Err(message) if message.starts_with("TARGET_CHANGED") => {
+                                    stale = true;
+                                    continue;
+                                }
+                                Err(message) => {
+                                    settle_error(emit, &mut self.messages, call, message);
+                                    break;
+                                }
+                            }
+                        }
+                        if !approved {
+                            call_index += 1;
+                            continue;
+                        }
+                    } else if let Some(approve) = &self.approve
+                        && let Err(reason) = check_approval(approve, call, &args)
+                    {
+                        let message = if reason.starts_with("denied") {
+                            reason
+                        } else {
+                            format!("denied: {reason}")
+                        };
+                        settle_error(emit, &mut self.messages, call, message);
+                        call_index += 1;
+                        continue;
+                    }
                 }
                 if cancel.is_cancelled() {
                     let result = "aborted".to_string();
@@ -740,8 +862,12 @@ impl Agent {
                 let parallel = tools.is_read_only_parallel(name) && !tools.is_mutating(name);
                 if !parallel {
                     emit_event(emit, AgentEvent::ToolStart { call: call.clone() });
-                    let call_id = call.id.clone();
-                    let outcome = {
+                    let outcome = if let Some(prepared) = approved_prepared.as_ref() {
+                        tools
+                            .execute_approved(call, &args, cancel, Some(prepared))
+                            .await
+                    } else {
+                        let call_id = call.id.clone();
                         let mut on_output = |chunk: &str| {
                             emit_event(
                                 emit,
@@ -922,6 +1048,27 @@ fn settle_outcome(
 
 fn check_approval(approve: &ApproveFn, call: &ToolCall, args: &Value) -> Result<(), String> {
     match catch_unwind(AssertUnwindSafe(|| approve(call, args))) {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(reason)) => {
+            let reason = reason.trim();
+            if reason.is_empty() {
+                Err("the user declined to run this tool".to_string())
+            } else {
+                Err(reason.to_string())
+            }
+        }
+        Err(_) => Err("approval failed; the tool was not run".to_string()),
+    }
+}
+
+fn check_preview_approval(
+    approve: &ApprovePreviewFn,
+    call: &ToolCall,
+    args: &Value,
+    preview: Option<&ApprovalPreview>,
+    stale: bool,
+) -> Result<(), String> {
+    match catch_unwind(AssertUnwindSafe(|| approve(call, args, preview, stale))) {
         Ok(Ok(())) => Ok(()),
         Ok(Err(reason)) => {
             let reason = reason.trim();

@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 use xlr_core::ToolSchema;
 
-use crate::guard::{real_target_in, replace_file};
-use crate::tools::str_arg;
+use crate::guard::{capture_target_state, real_target_in, replace_file, validate_target_state};
+use crate::tools::{PreparedFileMutation, str_arg};
 
 pub fn schema() -> ToolSchema {
     ToolSchema {
@@ -23,12 +23,79 @@ pub fn schema() -> ToolSchema {
     }
 }
 
-pub fn run_write(cwd: &Path, protected_paths: &[PathBuf], args: &Value) -> Result<String, String> {
+pub(crate) fn validate_args(args: &Value) -> Result<(), String> {
+    let _ = str_arg(args, "path")?;
+    let _ = str_arg(args, "content")?;
+    Ok(())
+}
+
+fn prepare_write_inner(
+    cwd: &Path,
+    protected_paths: &[PathBuf],
+    args: &Value,
+    require_preview: bool,
+) -> Result<PreparedFileMutation, String> {
     let path = str_arg(args, "path")?;
     let content = str_arg(args, "content")?;
     let real = real_target_in(cwd, &path, protected_paths)?;
-    let written = replace_file(&real, content.as_bytes())?;
-    Ok(format!("wrote {written} bytes to {path}"))
+    let (original_bytes, original) = capture_target_state(&real, &path)?;
+    let action = if original.exists {
+        "overwrite"
+    } else {
+        "create"
+    };
+    let preview_diff = match original_bytes {
+        Some(bytes) => match String::from_utf8(bytes) {
+            Ok(old_text) => crate::tools::edit::unified_diff_unbounded(&path, &old_text, &content),
+            Err(_) if require_preview => {
+                return Err(format!(
+                    "existing file {path} is not UTF-8 text; cannot display a safe preview"
+                ));
+            }
+            Err(_) => String::new(),
+        },
+        None => crate::tools::edit::unified_diff_unbounded(&path, "", &content),
+    };
+    let result = format!("wrote {} bytes to {path}", content.len());
+    Ok(PreparedFileMutation {
+        tool: "write",
+        display_path: path,
+        real_path: real,
+        original,
+        new_bytes: content.into_bytes(),
+        action,
+        preview_diff,
+        result,
+    })
+}
+
+pub(crate) fn prepare_write(
+    cwd: &Path,
+    protected_paths: &[PathBuf],
+    args: &Value,
+) -> Result<PreparedFileMutation, String> {
+    prepare_write_inner(cwd, protected_paths, args, true)
+}
+
+pub fn run_write(cwd: &Path, protected_paths: &[PathBuf], args: &Value) -> Result<String, String> {
+    let prepared = prepare_write_inner(cwd, protected_paths, args, false)?;
+    let rechecked = real_target_in(cwd, &prepared.display_path, protected_paths)?;
+    if rechecked != prepared.real_path {
+        return Err(format!(
+            "{}: the target changed during the write; nothing was written",
+            prepared.display_path
+        ));
+    }
+    validate_target_state(
+        &prepared.real_path,
+        &prepared.display_path,
+        &prepared.original,
+    )?;
+    let written = replace_file(&prepared.real_path, &prepared.new_bytes)?;
+    Ok(format!(
+        "wrote {written} bytes to {}",
+        prepared.display_path
+    ))
 }
 
 #[cfg(test)]

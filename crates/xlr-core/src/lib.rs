@@ -9,8 +9,9 @@ pub mod prompt;
 pub mod types;
 
 pub use agent::{
-    Agent, AgentConfig, AgentEvent, ApproveFn, ChatProvider, RunOutcome, ToolExecutor, ToolOutcome,
-    parse_tool_arguments, validate_pairing,
+    Agent, AgentConfig, AgentEvent, ApprovalPreview, ApproveFn, ApprovePreviewFn, ChatProvider,
+    PreparedApproval, RunOutcome, ToolExecutor, ToolOutcome, parse_tool_arguments,
+    validate_pairing,
 };
 pub use clip::{MAX_RESULT, clip, clip_with_tail_status};
 pub use compact::{

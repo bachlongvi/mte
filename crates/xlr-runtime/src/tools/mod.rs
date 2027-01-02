@@ -16,10 +16,28 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
-use xlr_core::{ToolCall, ToolExecutor, ToolOutcome, ToolSchema};
+use xlr_core::{
+    ApprovalPreview, PreparedApproval, ToolCall, ToolExecutor, ToolOutcome, ToolSchema,
+};
 
+use crate::guard::{
+    TargetState, real_target_in, reject_special_file, replace_file, validate_target_state,
+};
 use crate::mcp::{McpManager, McpTool, format_mcp_activation};
 use crate::privacy::{DataClassification, PersistKind, PrivacyErrorCode, PrivacySessionState};
+
+/// Prepared edit/write operation bound to an approval preview and exact target state.
+#[derive(Clone, Debug)]
+pub(crate) struct PreparedFileMutation {
+    pub(crate) tool: &'static str,
+    pub(crate) display_path: String,
+    pub(crate) real_path: PathBuf,
+    pub(crate) original: TargetState,
+    pub(crate) new_bytes: Vec<u8>,
+    pub(crate) action: &'static str,
+    pub(crate) preview_diff: String,
+    pub(crate) result: String,
+}
 
 pub struct ToolRuntime {
     pub cwd: PathBuf,
@@ -255,20 +273,14 @@ impl ToolRuntime {
         Ok(true)
     }
 
-    fn check_file_mutation_privacy(&self, args: &Value) -> Result<(), String> {
+    fn check_file_mutation_privacy_for_real(&self, real: &Path) -> Result<(), String> {
         if self.privacy.is_none() {
             return Ok(());
         }
-        let Ok(path) = str_arg(args, "path") else {
-            return Ok(());
-        };
-        let Ok(real) = crate::guard::real_target_in(&self.cwd, &path, &self.protected_paths) else {
-            return Ok(());
-        };
         let Some(mut state) = self.privacy_lock() else {
             return Ok(());
         };
-        if state.classify_path(&real, Some(&self.cwd)) == DataClassification::Restricted {
+        if state.classify_path(real, Some(&self.cwd)) == DataClassification::Restricted {
             if !state.grants().processing {
                 return Err(format!(
                     "{}: local processing grant is required to modify a restricted path; run /privacy grant processing",
@@ -284,6 +296,106 @@ impl ToolRuntime {
             ));
         }
         Ok(())
+    }
+
+    fn check_file_mutation_privacy(&self, args: &Value) -> Result<(), String> {
+        if self.privacy.is_none() {
+            return Ok(());
+        }
+        let Ok(path) = str_arg(args, "path") else {
+            return Ok(());
+        };
+        let Ok(real) = real_target_in(&self.cwd, &path, &self.protected_paths) else {
+            return Ok(());
+        };
+        self.check_file_mutation_privacy_for_real(&real)
+    }
+
+    fn validate_mutation_preflight(&self, name: &str, args: &Value) -> Result<(), String> {
+        match name {
+            "edit" => edit::validate_args(args)?,
+            "write" => write::validate_args(args)?,
+            _ => return Ok(()),
+        }
+        let path = str_arg(args, "path")?;
+        let real = real_target_in(&self.cwd, &path, &self.protected_paths)?;
+        reject_special_file(&real, &path)?;
+        self.check_file_mutation_privacy_for_real(&real)
+    }
+
+    fn prepare_file_approval(
+        &self,
+        call: &ToolCall,
+        args: &Value,
+    ) -> Result<Option<PreparedApproval>, String> {
+        let name = call.function.name.as_str();
+        let mutation = match name {
+            "edit" => {
+                self.validate_mutation_preflight(name, args)?;
+                match edit::prepare_edit(&self.cwd, &self.protected_paths, args) {
+                    Ok(mutation) => mutation,
+                    Err(err) => return Err(format!("PREVIEW_UNAVAILABLE: {err}")),
+                }
+            }
+            "write" => {
+                self.validate_mutation_preflight(name, args)?;
+                match write::prepare_write(&self.cwd, &self.protected_paths, args) {
+                    Ok(mutation) => mutation,
+                    Err(err) => return Err(format!("PREVIEW_UNAVAILABLE: {err}")),
+                }
+            }
+            _ => return Ok(None),
+        };
+        let preview = ApprovalPreview {
+            target: mutation.display_path.clone(),
+            action: mutation.action.to_string(),
+            diff: mutation.preview_diff.clone(),
+        };
+        let binding: Arc<dyn std::any::Any + Send + Sync> = Arc::new(mutation);
+        Ok(Some(PreparedApproval {
+            preview,
+            binding: Some(binding),
+        }))
+    }
+
+    fn validate_prepared_mutation(
+        &self,
+        call: &ToolCall,
+        prepared: Option<&PreparedApproval>,
+    ) -> Result<(), String> {
+        let Some(mutation) = prepared
+            .and_then(|prepared| prepared.binding.as_ref())
+            .and_then(|binding| binding.downcast_ref::<PreparedFileMutation>())
+        else {
+            return Ok(());
+        };
+        if mutation.tool != call.function.name.as_str() {
+            return Err(format!(
+                "TARGET_CHANGED: prepared {} approval does not match tool {}; nothing was written",
+                mutation.tool, call.function.name
+            ));
+        }
+        let real = real_target_in(&self.cwd, &mutation.display_path, &self.protected_paths)
+            .map_err(|err| {
+                format!(
+                    "TARGET_CHANGED: {} is no longer safely writable ({err}); nothing was written",
+                    mutation.display_path
+                )
+            })?;
+        if real != mutation.real_path {
+            return Err(format!(
+                "TARGET_CHANGED: {} resolved to a different target after approval; nothing was written",
+                mutation.display_path
+            ));
+        }
+        reject_special_file(&real, &mutation.display_path).map_err(|err| {
+            format!(
+                "TARGET_CHANGED: {} is no longer safely writable ({err}); nothing was written",
+                mutation.display_path
+            )
+        })?;
+        validate_target_state(&real, &mutation.display_path, &mutation.original)?;
+        self.check_file_mutation_privacy_for_real(&real)
     }
 }
 
@@ -336,6 +448,7 @@ impl ToolExecutor for ToolRuntime {
     fn preflight(&self, call: &ToolCall, args: &Value) -> Result<(), String> {
         let name = call.function.name.as_str();
         match name {
+            "edit" | "write" => self.validate_mutation_preflight(name, args),
             "shell" => self.check_shell_privacy(),
             "mcp" => match args.get("server").and_then(Value::as_str) {
                 Some(server) if !server.trim().is_empty() => {
@@ -349,6 +462,55 @@ impl ToolExecutor for ToolRuntime {
             },
             _ => Ok(()),
         }
+    }
+
+    fn prepare_approval(
+        &self,
+        call: &ToolCall,
+        args: &Value,
+    ) -> Result<Option<PreparedApproval>, String> {
+        self.prepare_file_approval(call, args)
+    }
+
+    fn validate_prepared(
+        &self,
+        call: &ToolCall,
+        _args: &Value,
+        prepared: Option<&PreparedApproval>,
+    ) -> Result<(), String> {
+        self.validate_prepared_mutation(call, prepared)
+    }
+
+    fn execute_approved<'a>(
+        &'a self,
+        call: &'a ToolCall,
+        args: &'a Value,
+        cancel: &'a CancellationToken,
+        prepared: Option<&'a PreparedApproval>,
+    ) -> Pin<Box<dyn Future<Output = ToolOutcome> + 'a>> {
+        Box::pin(async move {
+            if let Some(prepared) = prepared
+                && prepared.binding.is_some()
+            {
+                if let Err(message) = self.validate_prepared_mutation(call, Some(prepared)) {
+                    return ToolOutcome::error(format!("Error: {message}"));
+                }
+                if let Some(mutation) = prepared
+                    .binding
+                    .as_ref()
+                    .and_then(|binding| binding.downcast_ref::<PreparedFileMutation>())
+                {
+                    if cancel.is_cancelled() {
+                        return ToolOutcome::error("Error: aborted");
+                    }
+                    return match replace_file(&mutation.real_path, &mutation.new_bytes) {
+                        Ok(_) => ToolOutcome::ok(mutation.result.clone()),
+                        Err(message) => ToolOutcome::error(format!("Error: {message}")),
+                    };
+                }
+            }
+            self.execute(call, args, cancel).await
+        })
     }
 
     fn execute_with_output<'a>(

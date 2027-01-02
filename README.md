@@ -18,7 +18,7 @@ Forked from [Pi](https://github.com/earendil-works/pi) and [FreeHand](https://gi
 - **Inline terminal UI**: native scrollback, incremental Markdown, live shell output, and terminal cleanup. Print mode supports plain text and newline-delimited JSON.
 - **Sessions and context**: resume saved conversations by project, switch models or provider profiles, and compact long histories automatically or with `/compact`.
 - **Privacy and extensions**: privacy policies control access, storage, and disclosure. Optional stdio MCP servers start only on explicit activation; project servers require trust.
-- **Execution controls**: `/plan` blocks mutating calls even with `--yes`; TTY approvals or `--yes` are required to run them. Replies cut off by `length` or `content_filter` run no tools. These controls are [not a sandbox](docs/threat-model-safeguards.md).
+- **Execution controls**: `/plan` blocks mutating calls even with `--yes`; TTY approvals show the full shell command or the exact edit/write diff and revalidate the target before applying (or `--yes` is required in automation). Replies cut off by `length` or `content_filter` run no tools. These controls are [not a sandbox](docs/threat-model-safeguards.md).
 
 ## Build & Install
 

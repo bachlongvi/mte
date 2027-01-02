@@ -26,8 +26,8 @@ use tokio_util::sync::CancellationToken;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 use xlr_core::{
-    Agent, AgentConfig, AgentEvent, ApproveFn, ContextBudget, Protocol, RunOutcome, ToolCall,
-    ToolExecutor, Usage, build_system_prompt,
+    Agent, AgentConfig, AgentEvent, ApprovalPreview, ApproveFn, ApprovePreviewFn, ContextBudget,
+    Protocol, RunOutcome, ToolCall, ToolExecutor, Usage, build_system_prompt,
 };
 use xlr_providers::{ProviderConfig, UnifiedProvider};
 use xlr_runtime::{
@@ -191,6 +191,7 @@ struct Session {
     tools: ToolRuntime,
     agent: Agent,
     approver: ApproveFn,
+    preview_approver: Option<ApprovePreviewFn>,
     always_approved: Arc<Mutex<HashSet<String>>>,
     usage: UsageTotals,
     privacy: Arc<Mutex<PrivacySessionState>>,
@@ -219,6 +220,7 @@ impl Session {
         provider: PrivacyProvider<UnifiedProvider>,
         tools: ToolRuntime,
         approver: ApproveFn,
+        preview_approver: Option<ApprovePreviewFn>,
         always_approved: Arc<Mutex<HashSet<String>>>,
         plan_mode: bool,
         privacy: Arc<Mutex<PrivacySessionState>>,
@@ -230,6 +232,9 @@ impl Session {
         let mut agent = Agent::new(Some(system.clone()), agent_config.clone())
             .with_approval(approver.clone())
             .with_plan_mode(plan_mode);
+        if let Some(preview) = &preview_approver {
+            agent = agent.with_preview_approval(preview.clone());
+        }
         agent.set_context_budget(Some(context_budget_from(&model_metadata)));
         Self {
             cwd,
@@ -249,6 +254,7 @@ impl Session {
             tools,
             agent,
             approver,
+            preview_approver,
             always_approved,
             usage: UsageTotals::default(),
             privacy,
@@ -282,6 +288,9 @@ impl Session {
         self.persistence.detach_for_clear();
         let mut agent = Agent::new(Some(self.system.clone()), self.agent_config.clone())
             .with_approval(self.approver.clone());
+        if let Some(preview) = &self.preview_approver {
+            agent = agent.with_preview_approval(preview.clone());
+        }
         agent.set_context_budget(Some(context_budget_from(&self.model_metadata)));
         self.agent = agent;
         self.usage = UsageTotals::default();
@@ -1112,13 +1121,18 @@ pub async fn run_interactive(options: InteractiveOptions) -> i32 {
         let always_approved = Arc::new(Mutex::new(HashSet::new()));
         let approver: ApproveFn = if options.yes {
             Arc::new(|_, _| Ok(()))
-        } else if tty {
+        } else {
+            Arc::new(|_, _| Err(crate::DENY_HINT.to_string()))
+        };
+        let preview_approver: Option<ApprovePreviewFn> = if !options.yes && tty {
             let always = always_approved.clone();
             let router = router.clone();
             let color = !theme::no_color(true);
-            Arc::new(move |call, _args| prompt_tty_approval(call, &always, &router, color))
+            Some(Arc::new(move |call, _args, preview, stale| {
+                prompt_tty_approval(call, preview, stale, &always, &router, color)
+            }))
         } else {
-            Arc::new(|_, _| Err(crate::DENY_HINT.to_string()))
+            None
         };
         let mut session = Session::new(
             cwd,
@@ -1136,6 +1150,7 @@ pub async fn run_interactive(options: InteractiveOptions) -> i32 {
             provider,
             tools,
             approver,
+            preview_approver,
             always_approved,
             options.plan,
             privacy,
@@ -1884,9 +1899,57 @@ impl TtyControl {
     }
 }
 
+/// Escape terminal controls while preserving line boundaries, tabs, and significant whitespace.
+fn escape_terminal_controls_preserve_layout(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\n' => out.push('\n'),
+            '\t' => out.push('\t'),
+            '\r' => out.push_str("\\r"),
+            c if c.is_control() => {
+                let code = c as u32;
+                if code <= 0xff {
+                    out.push_str(&format!("\\x{code:02x}"));
+                } else {
+                    out.push_str(&format!("\\u{{{code:x}}}"));
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn format_approval_preview(preview: &ApprovalPreview) -> String {
+    let target = escape_terminal_controls_preserve_layout(&preview.target);
+    let action = escape_terminal_controls_preserve_layout(&preview.action);
+    let mut out = format!("file: {target}\nstatus: {action}");
+    if !preview.diff.is_empty() {
+        out.push('\n');
+        out.push_str(&escape_terminal_controls_preserve_layout(&preview.diff));
+    }
+    out
+}
+
+fn shell_command_preview(call: &ToolCall) -> String {
+    let raw = serde_json::from_str::<serde_json::Value>(&call.function.arguments)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("command")
+                .and_then(|command| command.as_str())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| call.function.arguments.clone());
+    escape_terminal_controls_preserve_layout(&raw)
+}
+
 /// Prompt inline in the TTY and block until the user chooses `y`, `n`/Esc/Ctrl+C, or `a`.
 fn prompt_tty_approval(
     call: &ToolCall,
+    preview: Option<&ApprovalPreview>,
+    stale: bool,
     always: &Mutex<HashSet<String>>,
     router: &ApprovalRouter,
     color: bool,
@@ -1895,10 +1958,17 @@ fn prompt_tty_approval(
         return Err("aborted".to_string());
     }
     let name = call.function.name.as_str();
-    if always
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .contains(name)
+    if stale {
+        always
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(name);
+    }
+    if !stale
+        && always
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains(name)
     {
         return if router.is_aborted() {
             Err("aborted".to_string())
@@ -1908,10 +1978,30 @@ fn prompt_tty_approval(
     }
     let detail = tool_arg_text(call);
     let prompt = format_approval_prompt(name, &detail, true, color);
+    let mut out = io::stdout();
+    if stale {
+        let target = preview
+            .map(|preview| preview.target.as_str())
+            .unwrap_or(name);
+        let target = escape_terminal_controls_preserve_layout(target);
+        let notice = format!(
+            "TARGET_CHANGED: {target} changed while awaiting approval; showing fresh preview"
+        );
+        let _ = write_crlf(&mut out, &format!("\n{notice}\n"));
+    }
+    if let Some(preview) = preview {
+        let block = format_approval_preview(preview);
+        let _ = write_crlf(&mut out, &format!("\n{block}\n"));
+    } else if name == "shell" {
+        let command = shell_command_preview(call);
+        let _ = write_crlf(&mut out, &format!("\ncommand:\n{command}\n"));
+    }
     let receiver = router.install();
     let _guard = ApprovalRouteGuard { router };
-    let mut out = io::stdout();
-    let _ = write_crlf(&mut out, &format!("\n{prompt} "));
+    if preview.is_none() && name != "shell" {
+        let _ = write_crlf(&mut out, "\n");
+    }
+    let _ = write_crlf(&mut out, &format!("{prompt} "));
     let choice = loop {
         match receiver.recv() {
             Ok(ApprovalInput::Cancelled) | Err(_) => {
