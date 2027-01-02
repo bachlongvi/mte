@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -39,6 +39,8 @@ pub enum SessionError {
     Import(String),
     #[error("cannot resolve session: {0}")]
     Resolve(String),
+    #[error("SESSION_APPEND_UNSAFE: {0}")]
+    AppendUnsafe(String),
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -568,17 +570,145 @@ fn create_private_file(path: &Path) -> Result<fs::File, SessionError> {
         .map_err(|err| io_error(&format!("cannot create {}", path.display()), err))
 }
 
-fn append_line(path: &Path, line: &str) -> Result<(), SessionError> {
+fn append_record(
+    path: &Path,
+    line: &str,
+    expected_fingerprint: &str,
+    loaded_entries: &[SessionEntry],
+) -> Result<String, SessionError> {
     let mut file = OpenOptions::new()
-        .append(true)
+        .read(true)
+        .write(true)
         .open(path)
-        .map_err(|err| io_error(&format!("cannot open {}", path.display()), err))?;
-    let mut buffer = String::with_capacity(line.len() + 1);
-    buffer.push_str(line);
-    buffer.push('\n');
-    file.write_all(buffer.as_bytes())
+        .map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                SessionError::AppendUnsafe(format!("session file is missing: {}", path.display()))
+            } else {
+                io_error(&format!("cannot open {}", path.display()), err)
+            }
+        })?;
+    file.lock()
+        .map_err(|err| io_error(&format!("cannot lock {}", path.display()), err))?;
+    let mut bytes = Vec::new();
+    file.seek(SeekFrom::Start(0))
+        .and_then(|_| file.read_to_end(&mut bytes))
+        .map_err(|err| io_error(&format!("cannot read {}", path.display()), err))?;
+    if sha256_hex(&bytes) != expected_fingerprint {
+        return Err(SessionError::AppendUnsafe(format!(
+            "{} changed on disk since it was loaded",
+            path.display()
+        )));
+    }
+    let ends_with_newline = bytes.ends_with(b"\n");
+    let mut segments: Vec<&[u8]> = bytes.split(|byte| *byte == b'\n').collect();
+    let unterminated = if ends_with_newline {
+        segments.pop();
+        None
+    } else {
+        segments.pop()
+    };
+    let mut parsed_entries: Vec<SessionEntry> = Vec::with_capacity(segments.len() + 1);
+    for (index, segment) in segments.iter().enumerate() {
+        let line_number = index + 1;
+        let text = std::str::from_utf8(segment).map_err(|_| {
+            SessionError::AppendUnsafe(format!(
+                "complete record on line {line_number} is not valid UTF-8"
+            ))
+        })?;
+        if text.trim().is_empty() {
+            return Err(SessionError::AppendUnsafe(format!(
+                "complete record on line {line_number} is empty"
+            )));
+        }
+        let value: Value = serde_json::from_str(text).map_err(|_| {
+            SessionError::AppendUnsafe(format!(
+                "complete record on line {line_number} is not valid JSON"
+            ))
+        })?;
+        let entry = SessionEntry::from_value(value, index == 0).map_err(|why| {
+            SessionError::AppendUnsafe(format!("complete record on line {line_number} {why}"))
+        })?;
+        parsed_entries.push(entry);
+    }
+
+    let mut truncate_to: Option<usize> = None;
+    let mut missing_newline = false;
+    if let Some(tail) = unterminated {
+        if tail.is_empty() {
+            return Err(SessionError::AppendUnsafe(
+                "session file has no complete header record".to_string(),
+            ));
+        }
+        let tail_text = std::str::from_utf8(tail);
+        match tail_text {
+            Ok(text) => match serde_json::from_str::<Value>(text) {
+                Ok(value) => {
+                    let entry = SessionEntry::from_value(value, parsed_entries.is_empty())
+                        .map_err(|why| {
+                            SessionError::AppendUnsafe(format!(
+                                "unterminated final record is not a valid session entry: {why}"
+                            ))
+                        })?;
+                    parsed_entries.push(entry);
+                    missing_newline = true;
+                }
+                Err(_) => {
+                    if parsed_entries.is_empty() {
+                        return Err(SessionError::AppendUnsafe(
+                            "incomplete header record cannot be repaired".to_string(),
+                        ));
+                    }
+                    truncate_to = Some(bytes.len() - tail.len());
+                }
+            },
+            Err(_) => {
+                if parsed_entries.is_empty() {
+                    return Err(SessionError::AppendUnsafe(
+                        "incomplete header record cannot be repaired".to_string(),
+                    ));
+                }
+                truncate_to = Some(bytes.len() - tail.len());
+            }
+        }
+    }
+    if parsed_entries.is_empty() {
+        return Err(SessionError::AppendUnsafe(
+            "session file has no complete header record".to_string(),
+        ));
+    }
+    if !matches!(parsed_entries[0].kind, SessionEntryKind::Session(_)) {
+        return Err(SessionError::AppendUnsafe(
+            "session file has an invalid header record".to_string(),
+        ));
+    }
+    if parsed_entries != loaded_entries {
+        return Err(SessionError::AppendUnsafe(format!(
+            "{} does not match the loaded session state",
+            path.display()
+        )));
+    }
+
+    let prefix_len = truncate_to.unwrap_or(bytes.len());
+    let mut suffix = String::new();
+    if missing_newline {
+        suffix.push('\n');
+    }
+    suffix.push_str(line);
+    suffix.push('\n');
+    let mut final_bytes = Vec::with_capacity(prefix_len + suffix.len());
+    final_bytes.extend_from_slice(&bytes[..prefix_len]);
+    final_bytes.extend_from_slice(suffix.as_bytes());
+    let fingerprint = sha256_hex(&final_bytes);
+
+    if let Some(prefix_len) = truncate_to {
+        file.set_len(prefix_len as u64)
+            .map_err(|err| io_error(&format!("cannot repair {}", path.display()), err))?;
+    }
+    file.seek(SeekFrom::Start(prefix_len as u64))
+        .and_then(|_| file.write_all(suffix.as_bytes()))
         .and_then(|()| file.flush())
-        .map_err(|err| io_error(&format!("cannot append to {}", path.display()), err))
+        .map_err(|err| io_error(&format!("cannot append to {}", path.display()), err))?;
+    Ok(fingerprint)
 }
 
 fn leaf_of(entries: &[SessionEntry]) -> Option<&str> {
@@ -632,6 +762,7 @@ pub struct SessionStore {
     entries: Vec<SessionEntry>,
     frozen: bool,
     legacy_read_only: bool,
+    fingerprint: String,
 }
 
 impl SessionStore {
@@ -706,7 +837,8 @@ impl SessionStore {
         let value = entry.to_json();
         let line = serde_json::to_string(&value)
             .map_err(|err| SessionError::Io(format!("cannot serialize session entry: {err}")))?;
-        append_line(&self.path, &line)?;
+        let fingerprint = append_record(&self.path, &line, &self.fingerprint, &self.entries)?;
+        self.fingerprint = fingerprint;
         self.entries.push(entry.clone());
         Ok(entry)
     }
@@ -906,20 +1038,33 @@ fn sanitize_import_privacy(
     })
 }
 
-fn parse_session_text(
-    text: &str,
+fn parse_session_bytes(
+    bytes: &[u8],
     path: &Path,
     legacy_read_only: bool,
 ) -> Result<SessionStore, SessionError> {
-    let mut lines: Vec<&str> = text.split('\n').collect();
-    if lines.last() == Some(&"") {
+    let mut lines: Vec<&[u8]> = bytes.split(|byte| *byte == b'\n').collect();
+    if lines.last() == Some(&&b""[..]) {
         lines.pop();
     }
     let mut entries: Vec<SessionEntry> = Vec::new();
-    for (index, line) in lines.iter().enumerate() {
+    for (index, raw_line) in lines.iter().enumerate() {
         let line_number = index + 1;
+        let is_last = index == lines.len().saturating_sub(1);
+        let line = match std::str::from_utf8(raw_line) {
+            Ok(line) => line,
+            Err(_) => {
+                if is_last {
+                    // A killed process can split a UTF-8 sequence in the final tail write.
+                    continue;
+                }
+                return Err(SessionError::Invalid(format!(
+                    "line {line_number} is not valid UTF-8"
+                )));
+            }
+        };
         if line.trim().is_empty() {
-            if index == lines.len().saturating_sub(1) {
+            if is_last {
                 continue;
             }
             return Err(SessionError::Invalid(format!(
@@ -930,7 +1075,7 @@ fn parse_session_text(
             Ok(value) => value,
             Err(_) => {
                 // A killed process can cut only the last write short.
-                if index == lines.len().saturating_sub(1) {
+                if is_last {
                     continue;
                 }
                 return Err(SessionError::Invalid(format!(
@@ -957,15 +1102,16 @@ fn parse_session_text(
         entries,
         frozen: false,
         legacy_read_only,
+        fingerprint: sha256_hex(bytes),
     })
 }
 
 /// Load a session JSONL file (v1 or v2) read-only-safe. Files under a legacy `sessions/` path
 /// load as read-only and refuse all further writes.
 pub fn load_session(file_path: &Path) -> Result<SessionStore, SessionError> {
-    let text = fs::read_to_string(file_path)
+    let bytes = fs::read(file_path)
         .map_err(|err| io_error(&format!("cannot read {}", file_path.display()), err))?;
-    parse_session_text(&text, file_path, is_legacy_session_path(file_path))
+    parse_session_bytes(&bytes, file_path, is_legacy_session_path(file_path))
 }
 
 /// Create a new v2 session under `<xlr_dir>/sessions-v2/<encoded-cwd>/`.
@@ -1009,6 +1155,7 @@ pub fn create_session_with_options(
     file.write_all(&bytes)
         .and_then(|()| file.flush())
         .map_err(|err| io_error(&format!("cannot write {}", path.display()), err))?;
+    let fingerprint = sha256_hex(&bytes);
     Ok(SessionStore {
         id,
         path,
@@ -1016,6 +1163,7 @@ pub fn create_session_with_options(
         entries: vec![header_entry],
         frozen: false,
         legacy_read_only: false,
+        fingerprint,
     })
 }
 
@@ -1055,6 +1203,7 @@ pub fn import_legacy_session(v1_path: &Path, v2_dir: &Path) -> Result<SessionSto
     file.write_all(&bytes)
         .and_then(|()| file.flush())
         .map_err(|err| io_error(&format!("cannot write {}", path.display()), err))?;
+    let fingerprint = sha256_hex(&bytes);
     let mut store = SessionStore {
         id,
         path,
@@ -1062,6 +1211,7 @@ pub fn import_legacy_session(v1_path: &Path, v2_dir: &Path) -> Result<SessionSto
         entries: vec![header_entry],
         frozen: false,
         legacy_read_only: false,
+        fingerprint,
     };
     let mut copied_first = false;
     for entry in lineage {
