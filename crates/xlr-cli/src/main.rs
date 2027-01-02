@@ -707,6 +707,7 @@ async fn run_print(flags: Flags, prompt: String) -> i32 {
             auth_scheme: loaded.config.auth_scheme.clone(),
             headers: loaded.config.headers.clone(),
             extra_body: loaded.config.extra_body.clone(),
+            max_output_tokens: model_metadata.max_output_tokens,
             idle_timeout_ms: network.idle_timeout_ms,
             connect_timeout_ms: network.connect_timeout_ms,
             post_finish_drain_ms: network.post_finish_drain_ms,

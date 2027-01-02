@@ -75,7 +75,7 @@ XLR selects a provider in this order:
 2. `--profile <name>` selects a profile from [`~/.xlr/providers.json`](docs/architecture.md#provider-profile-example); otherwise XLR uses the active profile if set. An installation `.env` can still supply runtime settings such as retries.
 3. Without a selected profile, XLR looks for an installation `.env` next to the executable or in its parent directory. It never loads the target project's `.env` automatically.
 
-Set `XLR_HOME` to change the `~/.xlr` directory. Use `--model <name>` or `--context-window <tokens>` to override model defaults for a run.
+Set `XLR_HOME` to change the `~/.xlr` directory. Use `--model <name>` or `--context-window <tokens>` to override model defaults for a run. Profile `maxOutputTokens` and per-model `models.<model>.maxOutputTokens` control the wire generation limit; conflicting `extraBody` limit keys fail closed with `OUTPUT_LIMIT_CONFLICT` before any request.
 
 ## Workspace layout
 

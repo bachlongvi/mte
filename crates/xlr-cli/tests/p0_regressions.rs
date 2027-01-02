@@ -7,7 +7,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use support::{FakeServer, ResponseSpec, done_line, finish_chunk, text_delta};
 
 const BIN: &str = env!("CARGO_BIN_EXE_xlr");
@@ -402,4 +402,155 @@ fn p0_interactive_save_suspends_until_clear_and_status_reports_it() {
     assert!(stdout.contains("interactive-0"), "{stdout}");
     assert!(stdout.contains("interactive-1"), "{stdout}");
     assert_eq!(server.request_count(), 2);
+}
+
+#[test]
+fn p0_output_limit_precedence_switches_and_conflict_before_http() {
+    let server = FakeServer::start(|req, _| {
+        if req.path.ends_with("/messages") {
+            ResponseSpec::sse(vec![
+                support::data_line(json!({
+                    "type": "message_start",
+                    "message": {"usage": {"input_tokens": 1, "output_tokens": 0}}
+                })),
+                support::data_line(json!({
+                    "type": "content_block_start",
+                    "index": 0,
+                    "content_block": {"type": "text", "text": ""}
+                })),
+                support::data_line(json!({
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": {"type": "text_delta", "text": "anthropic ok"}
+                })),
+                support::data_line(json!({
+                    "type": "content_block_stop",
+                    "index": 0
+                })),
+                support::data_line(json!({
+                    "type": "message_delta",
+                    "delta": {"stop_reason": "end_turn"}
+                })),
+                support::data_line(json!({"type": "message_stop"})),
+            ])
+        } else {
+            ResponseSpec::sse(vec![
+                text_delta("chat ok"),
+                finish_chunk("stop"),
+                done_line(),
+            ])
+        }
+    });
+    let sandbox = Sandbox::new(&server.base_url(), &[]);
+    let xlr_home = sandbox.home.join(".xlr");
+    fs::create_dir_all(&xlr_home).unwrap();
+    let store = json!({
+        "version": 1,
+        "active": "p1",
+        "providers": [
+            {
+                "name": "p1",
+                "baseUrl": server.base_url(),
+                "apiKey": "local-p1-key",
+                "model": "m-base",
+                "protocol": "chat-completions",
+                "reasoningFormat": "openai",
+                "maxOutputTokens": 4096,
+                "models": {"m-small": {"maxOutputTokens": 1024}}
+            },
+            {
+                "name": "p2",
+                "baseUrl": server.base_url(),
+                "apiKey": "local-p2-key",
+                "model": "claude-test",
+                "protocol": "anthropic",
+                "reasoningFormat": "openai",
+                "maxOutputTokens": 2048
+            },
+            {
+                "name": "p3",
+                "baseUrl": server.base_url(),
+                "apiKey": "local-p3-key",
+                "model": "unknown-local-model",
+                "protocol": "chat-completions",
+                "reasoningFormat": "openai"
+            },
+            {
+                "name": "conflict",
+                "baseUrl": server.base_url(),
+                "apiKey": "local-conflict-key",
+                "model": "m-base",
+                "protocol": "chat-completions",
+                "reasoningFormat": "openai",
+                "maxOutputTokens": 1024,
+                "extraBody": {"max_tokens": 2048}
+            }
+        ]
+    });
+    fs::write(
+        xlr_home.join("providers.json"),
+        serde_json::to_string_pretty(&store).unwrap(),
+    )
+    .unwrap();
+
+    let input = [
+        "base prompt",
+        "/model m-small",
+        "small prompt",
+        "/model unknown-local-model",
+        "unknown prompt",
+        "/provider p2",
+        "provider prompt",
+        "/exit",
+    ]
+    .join("\n")
+        + "\n";
+    let output = run_cli(&sandbox, &["--profile", "p1"], Some(input.as_str()));
+    assert!(
+        output.status.success(),
+        "exit={:?} stderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let requests = server.requests();
+    assert_eq!(requests.len(), 4, "{:?}", requests.len());
+    assert_eq!(requests[0].body["model"], "m-base");
+    assert_eq!(requests[0].body["max_tokens"], 4096);
+    assert_eq!(requests[1].body["model"], "m-small");
+    assert_eq!(requests[1].body["max_tokens"], 1024);
+    assert_eq!(requests[2].body["model"], "unknown-local-model");
+    assert_eq!(requests[2].body["max_tokens"], 4096);
+    assert_eq!(requests[3].path, "/v1/messages");
+    assert_eq!(requests[3].body["model"], "claude-test");
+    assert_eq!(requests[3].body["max_tokens"], 2048);
+
+    let unknown_profile = run_cli(&sandbox, &["--profile", "p3", "-p", "unknown prompt"], None);
+    assert!(unknown_profile.status.success(), "{unknown_profile:?}");
+    let requests = server.requests();
+    assert_eq!(requests.len(), 5);
+    assert_eq!(requests[4].body["max_tokens"], 64000);
+
+    let conflict = run_cli(
+        &sandbox,
+        &["--profile", "conflict", "-p", "--json", "conflict prompt"],
+        None,
+    );
+    assert_eq!(conflict.status.code(), Some(1));
+    let events = parse_ndjson(&String::from_utf8_lossy(&conflict.stdout));
+    assert!(
+        events.iter().any(|event| {
+            event["type"] == "error"
+                && event["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("OUTPUT_LIMIT_CONFLICT")
+        }),
+        "{events:?}"
+    );
+    assert_eq!(result_event(&events)["exitCode"], 1);
+    assert_eq!(
+        server.request_count(),
+        5,
+        "conflicting extras must be rejected before any HTTP request"
+    );
 }

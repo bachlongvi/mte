@@ -17,7 +17,7 @@ use xlr_core::{
     ToolCall, ToolSchema, Usage,
 };
 
-use crate::chat_completions::{MAX_TOKENS, ProviderConfig, collect_secrets};
+use crate::chat_completions::{ProviderConfig, collect_secrets};
 use crate::redact::Redactor;
 use crate::transport::{
     StreamParser, apply_extra_body, build_native_headers, build_reply, fail, finite_u64,
@@ -376,12 +376,31 @@ pub fn build_body(config: &ProviderConfig, request: &ChatRequest) -> Value {
                 .collect(),
         ),
     );
+    let max_output = config.resolved_output_tokens();
     body.insert(
         "generationConfig".into(),
-        json!({ "maxOutputTokens": MAX_TOKENS }),
+        json!({ "maxOutputTokens": max_output }),
     );
 
     apply_extra_body(&mut body, &config.extra_body, &OWNED_BODY);
+    if config.max_output_tokens.is_some() {
+        // Sibling generationConfig extras were merged without touching the resolved limit; keep
+        // the limit present after extra-body replacement.
+        match body
+            .get_mut("generationConfig")
+            .and_then(Value::as_object_mut)
+        {
+            Some(generation) => {
+                generation.insert("maxOutputTokens".into(), json!(max_output));
+            }
+            None => {
+                body.insert(
+                    "generationConfig".into(),
+                    json!({ "maxOutputTokens": max_output }),
+                );
+            }
+        }
+    }
     if let Some(thinking) = thinking_config(config.reasoning_effort.as_deref()) {
         // Configured effort takes precedence even if extra_body replaced or removed generationConfig.
         body.remove("generation_config");
@@ -588,6 +607,9 @@ pub struct GeminiProvider {
 
 impl GeminiProvider {
     pub fn new(config: ProviderConfig) -> Result<Self, ProviderError> {
+        config
+            .validate_output_limit()
+            .map_err(ProviderError::failed)?;
         let redactor = Redactor::new(collect_secrets(&config));
         let client = Client::builder().build().map_err(|err| {
             ProviderError::failed(

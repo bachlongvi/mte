@@ -16,7 +16,7 @@ use xlr_core::{
     ToolCall, ToolSchema, Usage,
 };
 
-use crate::chat_completions::{MAX_TOKENS, ProviderConfig, collect_secrets};
+use crate::chat_completions::{ProviderConfig, collect_secrets};
 use crate::redact::Redactor;
 use crate::transport::{
     StreamParser, apply_extra_body, build_native_headers, build_reply, fail, finite_u64,
@@ -292,7 +292,7 @@ pub fn build_body(config: &ProviderConfig, request: &ChatRequest) -> Value {
     let mut body = Map::new();
     body.insert("model".into(), json!(config.model));
     body.insert("stream".into(), json!(true));
-    body.insert("max_tokens".into(), json!(MAX_TOKENS));
+    body.insert("max_tokens".into(), json!(config.resolved_output_tokens()));
     if !system.trim().is_empty() {
         body.insert(
             "system".into(),
@@ -670,6 +670,9 @@ pub struct AnthropicProvider {
 
 impl AnthropicProvider {
     pub fn new(config: ProviderConfig) -> Result<Self, ProviderError> {
+        config
+            .validate_output_limit()
+            .map_err(ProviderError::failed)?;
         let redactor = Redactor::new(collect_secrets(&config));
         let client = Client::builder().build().map_err(|err| {
             ProviderError::failed(

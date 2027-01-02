@@ -123,7 +123,7 @@ impl ProviderSettings {
         }
     }
 
-    fn provider_config(&self, model: &str) -> ProviderConfig {
+    fn provider_config(&self, model: &str, max_output_tokens: Option<u64>) -> ProviderConfig {
         ProviderConfig {
             base_url: self.base_url.clone(),
             api_key: self.api_key.clone(),
@@ -133,6 +133,7 @@ impl ProviderSettings {
             auth_scheme: self.auth_scheme.clone(),
             headers: self.headers.clone(),
             extra_body: self.extra_body.clone(),
+            max_output_tokens,
             idle_timeout_ms: self.network.idle_timeout_ms,
             connect_timeout_ms: self.network.connect_timeout_ms,
             post_finish_drain_ms: self.network.post_finish_drain_ms,
@@ -148,11 +149,12 @@ impl ProviderSettings {
 fn build_privacy_provider(
     settings: &ProviderSettings,
     model: &str,
+    max_output_tokens: Option<u64>,
     privacy: &Arc<Mutex<PrivacySessionState>>,
     destination: Option<DestinationFingerprint>,
 ) -> Result<PrivacyProvider<UnifiedProvider>, String> {
-    let provider =
-        UnifiedProvider::new(settings.provider_config(model)).map_err(|err| err.to_string())?;
+    let provider = UnifiedProvider::new(settings.provider_config(model, max_output_tokens))
+        .map_err(|err| err.to_string())?;
     Ok(PrivacyProvider::new(provider, privacy.clone(), destination))
 }
 
@@ -780,17 +782,22 @@ fn switch_provider(session: &mut Session, raw_name: &str) -> String {
     }
     let next_settings =
         ProviderSettings::from_profile(&profile, &session.provider_settings.network);
-    let next_provider =
-        match build_privacy_provider(&next_settings, &model, &session.privacy, next_dest.clone()) {
-            Ok(provider) => provider,
-            Err(err) => return format!("provider switch failed: {}\n", clean_label(&err)),
-        };
     let metadata = resolve_model_metadata_for(
         &model,
         session.cli_context_window,
         Some(&profile),
         session.env_context_window,
     );
+    let next_provider = match build_privacy_provider(
+        &next_settings,
+        &model,
+        metadata.max_output_tokens,
+        &session.privacy,
+        next_dest.clone(),
+    ) {
+        Ok(provider) => provider,
+        Err(err) => return format!("provider switch failed: {}\n", clean_label(&err)),
+    };
     session.model = model.clone();
     session.protocol = profile.protocol.as_str().to_string();
     session.provider_profile = Some(profile.name.clone());
@@ -866,21 +873,22 @@ fn switch_model(session: &mut Session, raw_name: &str) -> String {
             return format!("model switch denied: {}: {}\n", denial.code, denial.message);
         }
     }
-    let next_provider = match build_privacy_provider(
-        &session.provider_settings,
-        name,
-        &session.privacy,
-        next_dest.clone(),
-    ) {
-        Ok(provider) => provider,
-        Err(err) => return format!("model switch failed: {}\n", clean_label(&err)),
-    };
     let metadata = resolve_model_metadata_for(
         name,
         session.cli_context_window,
         session.current_profile(),
         session.env_context_window,
     );
+    let next_provider = match build_privacy_provider(
+        &session.provider_settings,
+        name,
+        metadata.max_output_tokens,
+        &session.privacy,
+        next_dest.clone(),
+    ) {
+        Ok(provider) => provider,
+        Err(err) => return format!("model switch failed: {}\n", clean_label(&err)),
+    };
     session.model = name.to_string();
     session.destination = next_dest;
     session.provider = next_provider;
@@ -1078,12 +1086,16 @@ pub async fn run_interactive(options: InteractiveOptions) -> i32 {
             persistence.attach_resumed(session);
         }
         let privacy = Arc::new(Mutex::new(privacy_state));
-        let provider =
-            match build_privacy_provider(&provider_settings, &model, &privacy, destination.clone())
-            {
-                Ok(provider) => provider,
-                Err(err) => return setup_error(&err, 1),
-            };
+        let provider = match build_privacy_provider(
+            &provider_settings,
+            &model,
+            model_metadata.max_output_tokens,
+            &privacy,
+            destination.clone(),
+        ) {
+            Ok(provider) => provider,
+            Err(err) => return setup_error(&err, 1),
+        };
         let api_key = api_key_option(&provider_settings.api_key);
         let tools = ToolRuntime::new(cwd.clone(), protected_paths, api_key)
             .with_privacy(privacy.clone())
